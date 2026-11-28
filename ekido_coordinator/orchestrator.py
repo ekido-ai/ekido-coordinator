@@ -75,6 +75,7 @@ class Orchestrator:
         self._placing: set[str] = set()  # jobs whose first placement is running right now (probes take a while)
         self._placing_lock = threading.Lock()
         self._seen_online: dict[str, set[str]] = {}  # waiting job -> providers that were connected at the last look
+        self.may_retry = None  # Called with a job ID before a waiting job is started later. False: nobody is paying for it now.
         # (provider, workload key) -> what real probes found. In memory: a restart simply measures again.
         self._qualified: dict[tuple[str, str, float | None], Decision] = {}
         self._probation_done: dict[str, int] = {}  # job -> fencing token already checked.
@@ -351,10 +352,13 @@ class Orchestrator:
         placed = []
         for job_id in waiting:
             new = online - self._seen_online.get(job_id, set())
-            self._seen_online[job_id] = set(online)
             if not new:
+                self._seen_online[job_id] = set(online)
                 continue  # nothing has connected since the last try: asking again would only repeat the same refusals
             try:
+                if self.may_retry is not None and not self.may_retry(job_id):
+                    continue  # not remembered as seen, so it is asked again: the Platform links an order just after activation
+                self._seen_online[job_id] = set(online)
                 if self.start_job(job_id) != JobState.OPEN.value:
                     placed.append(job_id)
             except Exception:

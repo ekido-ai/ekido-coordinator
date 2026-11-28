@@ -14,7 +14,9 @@ try:
 except ImportError:
     from tests.test_orchestrator import Fixture
 
+from ekido_coordinator.fiat_settlement import NoOrder
 from ekido_coordinator.models import Job
+from ekido_coordinator.rails import still_paid
 
 
 class RetryWaiting(Fixture):
@@ -77,6 +79,55 @@ class RetryWaiting(Fixture):
         self.net.probe = probe_while_another_call_arrives
         self.assertEqual(self.orch.start_job(self.job_id), "ASSIGNED")
         self.assertEqual((inner, len(self.net.started)), (["OPEN"], 1))
+
+
+class RetryOnlyWhatIsStillPaid(Fixture):
+    """A refund, or a start that failed without the cancel arriving, can leave a job waiting that nobody is paying for."""
+
+    def waiting(self, order=None, rail=None):
+        def order_of(job_id):
+            if isinstance(order, Exception):
+                raise order
+            if order is None:
+                raise NoOrder(job_id)
+            return {"status": order}
+
+        with Session(self.engine) as session:
+            session.get(Job, self.job_id).payment_rail = rail
+            session.commit()
+        self.orch.may_retry = still_paid(self.engine, order_of)
+        self.net.connected = set()
+        self.assertEqual(self.orch.start_job(self.job_id), "OPEN")
+        self.net.connected = {self.a}
+
+    def test_a_held_order_starts(self):
+        self.waiting(order="HELD", rail="fiat")
+        self.assertEqual(self.orch.retry_waiting(), [self.job_id])
+
+    def test_a_refunded_order_does_not_start_even_for_an_unmarked_job(self):
+        for rail in ("fiat", None):
+            with self.subTest(rail=rail):
+                self.setUp()
+                self.waiting(order="REFUNDED", rail=rail)
+                self.assertEqual(self.orch.retry_waiting(), [])
+                self.assertEqual((self.state(), self.net.started), ("OPEN", []))
+
+    def test_a_rupee_job_with_no_order_does_not_start_but_one_linked_a_moment_later_does(self):
+        self.waiting(order=None, rail="fiat")
+        self.assertEqual(self.orch.retry_waiting(), [])
+        self.orch.may_retry = still_paid(self.engine, lambda job_id: {"status": "HELD"})  # the Platform has linked it now
+        self.assertEqual(self.orch.retry_waiting(), [self.job_id])
+
+    def test_a_job_that_is_not_rupee_and_has_no_order_starts_as_before(self):
+        self.waiting(order=None, rail=None)
+        self.assertEqual(self.orch.retry_waiting(), [self.job_id])
+
+    def test_a_platform_that_cannot_answer_delays_the_start_instead_of_allowing_it(self):
+        self.waiting(order=RuntimeError("the Platform answered 503"), rail="fiat")
+        with self.assertLogs(level="ERROR"):
+            self.assertEqual(self.orch.retry_waiting(), [])
+        self.orch.may_retry = still_paid(self.engine, lambda job_id: {"status": "HELD"})
+        self.assertEqual(self.orch.retry_waiting(), [self.job_id])
 
 
 # The fixture module's own tests run there, not here.

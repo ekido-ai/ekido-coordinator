@@ -39,6 +39,25 @@ def is_fiat(job: Job | None) -> bool:
     return job is not None and job.payment_rail == FIAT
 
 
+def still_paid(engine: Engine, order_of: Callable[[str], dict]) -> Callable[[str], bool]:
+    """For a job about to be started long after its activation: may it still run?
+
+    `order_of` asks the Platform for the job's order and raises `NoOrder` if there is none. A job with an order runs only while the order
+    is HELD (not after a refund). A rupee job with no order was never linked (its start failed and the cancel did not arrive). A job that
+    is not marked as rupee and has no order is the operator's or the chain's, and runs as before. Any other error is raised."""
+
+    def check(job_id: str) -> bool:
+        from .fiat_settlement import NoOrder
+
+        try:
+            return order_of(job_id).get("status") == "HELD"
+        except NoOrder:
+            with Session(engine) as session:
+                return not is_fiat(session.get(Job, job_id))
+
+    return check
+
+
 def chain_only(engine: Engine, hook: Callable[..., Any]) -> Callable[..., Any]:
     """The chain step `hook`, run for every job except a rupee job. The first argument of every chain hook is the job ID."""
 
