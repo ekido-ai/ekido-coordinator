@@ -12,10 +12,10 @@ from decimal import Decimal
 from eth_account import Account
 from sqlalchemy.orm import Session
 
-from ekido_coordinator import jobs
+from ekido_coordinator import job_keys, jobs
 from ekido_coordinator.fiat_settlement import FiatSettlement, HttpPlatformPayments, NoOrder, split_paise
 from ekido_coordinator.main import Settings, create_app
-from ekido_coordinator.models import Checkpoint, Provider, Wallet
+from ekido_coordinator.models import Checkpoint, Job, Provider, Wallet
 
 
 class FakePlatform:
@@ -83,6 +83,43 @@ class Settle(unittest.TestCase):
                 parent = digest
             s.commit()
             return job.id
+
+    def state_of(self, job_id):
+        with Session(self.engine) as s:
+            return s.get(Job, job_id).state
+
+    def test_a_paid_or_refunded_job_reaches_an_ended_state_once(self):
+        passed, failed, cancelled = self.job("COMPLETED"), self.job("FAILED", accepted=((5, "a"),)), self.job("CANCELLED", accepted=((5, "b"),))
+        for job_id in (passed, failed, cancelled):
+            self.service.on_job_finished(job_id)
+        self.assertEqual([self.state_of(j) for j in (passed, failed, cancelled)], ["SETTLED", "REFUNDED", "CANCELLED"])
+        self.assertTrue({self.state_of(passed), self.state_of(failed)} <= job_keys.ENDED_JOB_STATES)  # so "delete my data" can go ahead
+        self.assertEqual(self.service.on_job_finished(passed), "done")
+        self.assertEqual(len(self.platform.settled), 1)
+
+    def test_a_passed_job_that_earned_nothing_ends_as_refunded(self):
+        job_id = self.job("COMPLETED", accepted=((5, "a"),))
+        with Session(self.engine) as s:
+            s.get(Provider, self.keys["A"]).price_per_step = Decimal(0)
+            s.commit()
+        self.service.on_job_finished(job_id)
+        self.assertEqual(self.state_of(job_id), "REFUNDED")
+
+    def test_a_job_the_platform_has_not_confirmed_is_not_moved(self):
+        class Refuses(FakePlatform):
+            def settle(self, job_id, payouts):
+                raise RuntimeError("the Platform answered 503")
+
+        self.service.platform = Refuses()
+        job_id = self.job("COMPLETED")
+        with self.assertRaises(RuntimeError):
+            self.service.on_job_finished(job_id)
+        self.assertEqual(self.state_of(job_id), "COMPLETED")
+        self.service.platform = FakePlatform(known=False)  # a chain job: no rupee order, so its state belongs to the chain rail
+        for state in ("COMPLETED", "FAILED"):
+            other = self.job(state, accepted=((5, "b"),))
+            self.assertEqual(self.service.on_job_finished(other), "not-fiat")
+            self.assertEqual(self.state_of(other), state)
 
     def test_a_completed_job_pays_each_provider_by_what_it_earned_and_exactly_the_budget(self):
         job_id = self.job("COMPLETED")  # A: 10 steps x 0.001 = 0.01; B: 30 steps x 0.003 = 0.09
