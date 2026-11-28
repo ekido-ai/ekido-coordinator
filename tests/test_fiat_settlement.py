@@ -7,6 +7,7 @@ except ImportError:  # run as tests.<module> (the Postgres CI step)
 import io
 import unittest
 import urllib.error
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from eth_account import Account
@@ -120,6 +121,40 @@ class Settle(unittest.TestCase):
             other = self.job(state, accepted=((5, "b"),))
             self.assertEqual(self.service.on_job_finished(other), "not-fiat")
             self.assertEqual(self.state_of(other), state)
+
+    def expire(self, job_id):
+        with Session(self.engine) as s:
+            s.get(Job, job_id).deadline = datetime.now(timezone.utc) - timedelta(minutes=1)
+            s.commit()
+
+    def test_a_paid_job_that_never_started_is_refunded_after_its_deadline_and_only_then(self):
+        late, waiting = self.job("OPEN", accepted=()), self.job("OPEN", accepted=((5, "a"),))
+        self.assertEqual(self.service.sweep()["refunded"], 0)  # both still inside their deadline
+        self.expire(late)
+        self.assertEqual(self.service.sweep()["refunded"], 1)
+        self.assertEqual((self.platform.refunded, self.state_of(late), self.state_of(waiting)), ([late], "CANCELLED", "OPEN"))
+
+    def test_an_expired_job_is_left_alone_without_a_held_order(self):
+        job_id = self.job("OPEN", accepted=())
+        self.expire(job_id)
+        for platform in (FakePlatform(known=False),):  # a chain job
+            self.service.platform = platform
+            self.assertEqual(self.service.cancel_expired(), [])
+
+        class Refunded(FakePlatform):
+            def order(self, job_id):
+                return {"status": "REFUNDED"}
+
+        class Down(FakePlatform):
+            def order(self, job_id):
+                raise RuntimeError("the Platform answered 503")
+
+        self.service.platform = Refunded()
+        self.assertEqual(self.service.cancel_expired(), [])
+        self.service.platform = Down()
+        with self.assertLogs("ekido_coordinator.fiat_settlement", level="ERROR"):
+            self.assertEqual(self.service.cancel_expired(), [])
+        self.assertEqual(self.state_of(job_id), "OPEN")
 
     def test_a_completed_job_pays_each_provider_by_what_it_earned_and_exactly_the_budget(self):
         job_id = self.job("COMPLETED")  # A: 10 steps x 0.001 = 0.01; B: 30 steps x 0.003 = 0.09
