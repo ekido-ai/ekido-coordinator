@@ -22,7 +22,7 @@ from ekido_core.compiler import Decision, ProbeResult, Target, build_adaptation_
 from ekido_core.job_states import JobState
 
 from . import jobs as job_service
-from .events import EventBus, record_event
+from .events import EventBus, events_after, record_event
 from .models import AdaptationManifest, Checkpoint, GpuHardware, Job, JobAssignment, JobKey, Provider, ProviderReputation, RecoveryEvent, TrainingRun, Wallet
 from .scheduler import Candidate, Requirements, rank
 
@@ -72,6 +72,9 @@ class Orchestrator:
         self.quality = quality
         self._evaluating: set[str] = set()  # jobs whose final check is being asked right now
         self._evaluating_lock = threading.Lock()
+        self._placing: set[str] = set()  # jobs whose first placement is running right now (probes take a while)
+        self._placing_lock = threading.Lock()
+        self._seen_online: dict[str, set[str]] = {}  # waiting job -> providers that were connected at the last look
         # (provider, workload key) -> what real probes found. In memory: a restart simply measures again.
         self._qualified: dict[tuple[str, str, float | None], Decision] = {}
         self._probation_done: dict[str, int] = {}  # job -> fencing token already checked.
@@ -332,8 +335,47 @@ class Orchestrator:
 
     # ------------------------------------------------------- public actions
 
+    def retry_waiting(self) -> list[str]:
+        """Tries again to place jobs that were activated while no provider could take them, when a provider has connected since the last
+        look. Without this such a job stays OPEN for ever: placement otherwise runs only at activation. Returns the jobs it placed.
+
+        Only a job with a NO_PROVIDER warning is retried. That warning is written by `start_job` alone, so the job got through
+        activation (funded, or a rupee job the Platform had checked); a job that was created and never activated is left alone."""
+        with Session(self.engine) as session:
+            providers = session.scalars(select(Provider.id)).all()
+            waiting = [job.id for job in session.scalars(select(Job).where(Job.state == JobState.OPEN.value))
+                       if self._seconds_left(job) > 0
+                       and any(e["type"] == "failure.warning" and e["data"].get("rule") == "NO_PROVIDER" for e in events_after(session, job.id, 0))]
+        online = {provider for provider in providers if self.agents.is_connected(provider)}
+        self._seen_online = {job_id: seen for job_id, seen in self._seen_online.items() if job_id in waiting}
+        placed = []
+        for job_id in waiting:
+            new = online - self._seen_online.get(job_id, set())
+            self._seen_online[job_id] = set(online)
+            if not new:
+                continue  # nothing has connected since the last try: asking again would only repeat the same refusals
+            try:
+                if self.start_job(job_id) != JobState.OPEN.value:
+                    placed.append(job_id)
+            except Exception:
+                logging.getLogger(__name__).exception("retrying placement of job %s failed", job_id)
+        return placed
+
     def start_job(self, job_id: str) -> str:
         """First placement. Returns the new state."""
+        with self._placing_lock:
+            busy = job_id in self._placing
+            self._placing.add(job_id)
+        if busy:  # an activation and the retry sweep must not both place one job
+            with Session(self.engine) as session:
+                return session.get(Job, job_id).state
+        try:
+            return self._place_first(job_id)
+        finally:
+            with self._placing_lock:
+                self._placing.discard(job_id)
+
+    def _place_first(self, job_id: str) -> str:
         with Session(self.engine) as session:
             job = session.get(Job, job_id)
             if job.state != JobState.OPEN.value:

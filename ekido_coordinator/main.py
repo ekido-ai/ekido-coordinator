@@ -396,8 +396,19 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
                     logging.getLogger(__name__).exception("final evaluation sweep failed")
 
         evaluator = asyncio.create_task(evaluation_sweeper()) if quality is not None else None
+
+        async def placement_sweeper() -> None:
+            while True:  # a job activated with no provider online starts when one connects
+                await asyncio.sleep(20)
+                try:
+                    await asyncio.to_thread(gateway.orchestrator.retry_waiting)
+                except Exception:
+                    logging.getLogger(__name__).exception("placement sweep failed")
+
+        placer = asyncio.create_task(placement_sweeper())
         yield
         monitor.cancel()
+        placer.cancel()
         if evaluator is not None:
             evaluator.cancel()
         if sweeper is not None:
