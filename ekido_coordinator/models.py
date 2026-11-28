@@ -119,6 +119,8 @@ class Job(Timestamped, Base):
     # Only ever increases. A write carrying an older token comes from a zombie worker and is refused.
     fencing_token: Mapped[int] = mapped_column(BigInteger, default=0)
     attempt: Mapped[int] = mapped_column(Integer, default=0)
+    # "fiat" when the job is paid in rupees through the Platform; empty for an on-chain job (rails.py).
+    payment_rail: Mapped[str | None] = mapped_column(String(8), nullable=True)
 
     transitions: Mapped[list["JobTransition"]] = relationship(back_populates="job", order_by="JobTransition.seq")
 
