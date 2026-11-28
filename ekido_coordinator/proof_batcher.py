@@ -1,7 +1,9 @@
 """Every paid job's proof, batched into a Merkle tree and anchored on Base Sepolia (ticket C25).
 
-1. `record_proof` stores a job's proof: its terms hash, its verdict hash and its payout split. Recording the same proof
-   again changes nothing; recording a different one for the same job is refused.
+1. `record_proof` stores a job's proof: its terms hash, its verdict hash, its payout split and a random salt for that split.
+   Recording the same proof again changes nothing; recording a different one for the same job is refused. The proof record holds
+   only `sha256(salt || split)`, so a customer who holds their record cannot hash guessed splits to find out which providers trained
+   their job (core #99); the salt and split go only to the operator and the paid providers (`payout_evidence`).
 2. `Batcher.run_once` takes the proofs not yet in a batch, builds the tree (`ekido_core.proofs`), fixes the batch
    (a PENDING row, with each proof's place in it) and writes the root to the ProofAnchor contract.
 3. Crash safety: the batch is fixed *before* the write, so a retry rebuilds nothing and anchors the same root. Before
@@ -91,22 +93,33 @@ class Web3AnchorClient:
 # ---------------------------------------------------------------------------------------------------- recording
 
 
-def record_proof(session: Session, *, job_id: str, terms_hash: str, verdict_hash: str, payouts: dict[str, int]) -> Proof:
-    """Store a paid job's proof. Idempotent; a different proof for the same job is refused."""
-    core_proofs.proof_record(job_id, terms_hash, verdict_hash, payouts)  # validates everything before anything is stored
+def record_proof(session: Session, *, job_id: str, terms_hash: str, verdict_hash: str, payouts: dict[str, int], salt: bytes | None = None) -> Proof:
+    """Store a paid job's proof. Idempotent; a different proof for the same job is refused.
+
+    The proof gets a fresh random salt (`ekido_core.proofs.new_salt()`) unless one is given (tests do), so a caller cannot forget it. The salt
+    is what keeps the providers hidden from the customer: it is stored here and given only to the operator and the paid providers
+    (`payout_evidence`), never in the customer's proof (`proof_for_job`)."""
     existing = session.scalar(select(Proof).where(Proof.job_id == job_id))
     if existing is not None:
-        if (existing.terms_hash, existing.verdict_hash, existing.payouts) != (terms_hash, verdict_hash, dict(payouts)):
+        if existing.payouts_salt is None:
+            raise ProofError(f"the proof for job {job_id} was recorded before payout salting and cannot be used")
+        core_proofs.proof_record(job_id, terms_hash, verdict_hash, payouts, bytes.fromhex(existing.payouts_salt))  # validates the inputs again
+        same_salt = salt is None or salt.hex() == existing.payouts_salt
+        if not same_salt or (existing.terms_hash, existing.verdict_hash, existing.payouts) != (terms_hash, verdict_hash, dict(payouts)):
             raise ProofError(f"job {job_id} already has a different proof")
         return existing
-    proof = Proof(job_id=job_id, terms_hash=terms_hash, verdict_hash=verdict_hash, payouts=dict(payouts))
+    chosen = core_proofs.new_salt() if salt is None else salt
+    core_proofs.proof_record(job_id, terms_hash, verdict_hash, payouts, chosen)  # validates everything before anything is stored
+    proof = Proof(job_id=job_id, terms_hash=terms_hash, verdict_hash=verdict_hash, payouts=dict(payouts), payouts_salt=bytes(chosen).hex())
     session.add(proof)
     session.commit()
     return proof
 
 
 def _record(proof: Proof) -> dict:
-    return core_proofs.proof_record(proof.job_id, proof.terms_hash, proof.verdict_hash, proof.payouts)
+    if proof.payouts_salt is None:
+        raise ProofError(f"the proof for job {proof.job_id} has no payout salt (recorded before salting); it cannot go in a batch")
+    return core_proofs.proof_record(proof.job_id, proof.terms_hash, proof.verdict_hash, proof.payouts, bytes.fromhex(proof.payouts_salt))
 
 
 def _members(session: Session, batch: ProofBatch) -> list[Proof]:
@@ -182,6 +195,18 @@ def proof_for_job(session: Session, job_id: str) -> dict | None:
     out = core_proofs.prove(records, proof.leaf_index)
     out["batch"] = {"root": "0x" + batch.root, "count": batch.count, "status": batch.status, "tx_hash": batch.tx_hash, "onchain_id": batch.onchain_id}
     return out
+
+
+def payout_evidence(session: Session, job_id: str, payee: str | None = None) -> dict | None:
+    """The split and its salt for one job: what a paid provider (or the operator) needs to check that the record commits to their pay,
+    with `ekido_core.proofs.verify_payouts`. `payee` is the wallet of the provider asking, whose identity the caller has already
+    authenticated; None means the operator. Anyone else, and an unknown job, gets None. The customer never calls this."""
+    proof = session.scalar(select(Proof).where(Proof.job_id == job_id))
+    if proof is None or proof.payouts_salt is None:
+        return None
+    if payee is not None and payee not in proof.payouts:
+        return None
+    return {"job_id": job_id, "payouts": dict(proof.payouts), "salt": proof.payouts_salt, "payouts_hash": _record(proof)["payouts_hash"]}
 
 
 def verify_on_chain(session: Session, client: AnchorClient, job_id: str) -> bool:
