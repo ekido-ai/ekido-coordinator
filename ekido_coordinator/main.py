@@ -45,6 +45,7 @@ from .artifacts import ArtifactError, ArtifactStore, S3Blobs, UploadBudget, Uplo
 from .model_bundle import bundle as model_bundle
 from .events import EventBus, events_after, record_event
 from .models import Base, Checkpoint, FaultInjection, GpuHardware, IdempotencyRecord, Job, JobBinding, Provider, ProviderKey, QualityDecision, RecoveryEvent, Settlement, Wallet
+from .rails import FIAT, chain_only, fiat_creation_problem, fiat_rail_enabled, is_fiat
 from .orchestrator import Orchestrator, QualityLink
 from .quality_service import QuorumQuality
 
@@ -123,6 +124,8 @@ class CreateJobRequest(StrictModel):
     job_id: str | None = None
     client_address: str | None = None
     job_binding: dict[str, Any] | None = None
+    # "fiat": the Platform has a paid order for this job (rails.py). Never set by a wallet client.
+    payment_rail: Literal["fiat"] | None = None
 
 
 class FaultRequest(StrictModel):
@@ -343,9 +346,10 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
             explorer_url=settings.explorer_url or None,
             local_chain=settings.chain_id == 31337,
         )
-        gateway.orchestrator.on_job_finished = settlement.propose
-        gateway.orchestrator.on_job_started = settlement.on_job_started
-        gateway.orchestrator.on_recovered = settlement.on_recovered
+        # Every on-chain step skips a job paid in rupees (rails.py), so the two rails share one server without touching each other.
+        gateway.orchestrator.on_job_finished = chain_only(engine, settlement.propose)
+        gateway.orchestrator.on_job_started = chain_only(engine, settlement.on_job_started)
+        gateway.orchestrator.on_recovered = chain_only(engine, settlement.on_recovered)
         settlement.restore_pending()
 
     fiat = None
@@ -528,7 +532,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
     def create_job(body: CreateJobRequest, session: Session = Depends(get_session), idempotency_key: str | None = Header(default=None)) -> Any:
         # Refused here, not on a provider after the client has paid. Verifiers only need the policy if they're running.
         problems = spec_problems(body.workload) + (policy_problems(body.policy) if settings.verifier_addresses else [])
-        if settings.protocol_fee_bps and body.workload.get("protocol_fee") != {"bps": settings.protocol_fee_bps, "recipient": settings.protocol_fee_recipient}:
+        if settings.protocol_fee_bps and body.payment_rail != FIAT and body.workload.get("protocol_fee") != {"bps": settings.protocol_fee_bps, "recipient": settings.protocol_fee_recipient}:
             problems.append(f"protocol_fee must be {{\"bps\": {settings.protocol_fee_bps}, \"recipient\": \"{settings.protocol_fee_recipient}\"}}: see GET /fees")
         if problems:
             return JSONResponse(status_code=422, content={"error": "INVALID_JOB_SPEC", "problems": problems})
@@ -541,7 +545,12 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
                 return previous.response
 
         secure_fields = (body.job_id, body.client_address, body.job_binding)
-        if any(item is not None for item in secure_fields):
+        if body.payment_rail == FIAT:
+            problem = fiat_creation_problem(rail_enabled=fiat_rail_enabled(settings.platform_url, settings.platform_internal_token),
+                                            wallet_fields=any(item is not None for item in secure_fields), signed_terms="provider_terms" in body.workload)
+            if problem:
+                raise HTTPException(status_code=422, detail=problem)
+        elif any(item is not None for item in secure_fields):
             if not all(item is not None for item in secure_fields):
                 raise HTTPException(status_code=422, detail="job_id, client_address and job_binding must be provided together")
             try:
@@ -561,7 +570,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
             raise HTTPException(status_code=422, detail="public-chain jobs require signed provider quotes and a client binding")
         job = job_service.create_job(
             session, spec=body.workload, policy=body.policy, budget=body.budget_usdc, deadline_seconds=body.deadline_seconds,
-            reserved_id=body.job_id, client_address=body.client_address,
+            reserved_id=body.job_id, client_address=body.client_address, payment_rail=body.payment_rail,
         )
         if body.job_binding is not None:
             session.add(JobBinding(job_id=job.id, client_address=body.client_address.lower(), document=body.job_binding))
@@ -802,10 +811,10 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
     def activate(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
         """Runs placement, including real probes, so it can take a while. Calling it twice changes nothing."""
         job = load_job(session, job_id)
-        if job.state == JobState.OPEN.value and settlement is None and settings.chain_id != 31337 and (settings.rpc_url or settings.escrow_address or "provider_terms" in job.spec):
+        if job.state == JobState.OPEN.value and not is_fiat(job) and settlement is None and settings.chain_id != 31337 and (settings.rpc_url or settings.escrow_address or "provider_terms" in job.spec):
             raise HTTPException(status_code=409, detail="settlement verification is not configured; cannot start a public-chain job")
-        if settlement is not None and job.state == JobState.OPEN.value:
-            # No funds, no work: a provider must never run a job nobody can pay for.
+        if settlement is not None and job.state == JobState.OPEN.value and not is_fiat(job):
+            # No funds, no work (a rupee job is held by the Platform, which has checked its paid order before asking): a provider must never run a job nobody can pay for.
             try:
                 settlement.require_funded(job)
             except Exception as exc:

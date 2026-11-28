@@ -38,6 +38,7 @@ def create_job(
     client_wallet_id: str | None = None,
     client_address: str | None = None,
     reserved_id: str | None = None,
+    payment_rail: str | None = None,
 ) -> Job:
     job_id = reserved_id or new_id()
     job = Job(
@@ -54,6 +55,7 @@ def create_job(
         budget=budget,
         deadline=datetime.now(timezone.utc) + timedelta(seconds=deadline_seconds),
         state=JobState.OPEN.value,
+        payment_rail=payment_rail,
     )
     session.add(job)
     session.flush()
