@@ -45,7 +45,7 @@ from .artifacts import ArtifactError, ArtifactStore, S3Blobs, UploadBudget, Uplo
 from .model_bundle import bundle as model_bundle
 from .events import EventBus, events_after, record_event
 from .models import Base, Checkpoint, FaultInjection, GpuHardware, IdempotencyRecord, Job, JobBinding, Provider, ProviderKey, QualityDecision, RecoveryEvent, Settlement, Wallet
-from .rails import FIAT, chain_only, fiat_creation_problem, fiat_rail_enabled, is_fiat
+from .rails import FIAT, chain_only, fiat_creation_problem, fiat_rail_enabled, is_fiat, still_paid
 from .orchestrator import Orchestrator, QualityLink
 from .quality_service import QuorumQuality
 
@@ -365,6 +365,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
             fiat.on_job_finished(job_id)  # raises when the Platform is down; the orchestrator logs it and the sweep retries
 
         gateway.orchestrator.on_job_finished = finished
+        gateway.orchestrator.may_retry = still_paid(engine, fiat.platform.order)  # no late start after a refund
 
     if settings.index_enabled and settings.index_addresses:
         from .chain_index import ChainIndexer, RpcLogs
@@ -396,8 +397,19 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
                     logging.getLogger(__name__).exception("final evaluation sweep failed")
 
         evaluator = asyncio.create_task(evaluation_sweeper()) if quality is not None else None
+
+        async def placement_sweeper() -> None:
+            while True:  # a job activated with no provider online starts when one connects
+                await asyncio.sleep(20)
+                try:
+                    await asyncio.to_thread(gateway.orchestrator.retry_waiting)
+                except Exception:
+                    logging.getLogger(__name__).exception("placement sweep failed")
+
+        placer = asyncio.create_task(placement_sweeper())
         yield
         monitor.cancel()
+        placer.cancel()
         if evaluator is not None:
             evaluator.cancel()
         if sweeper is not None:
