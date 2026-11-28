@@ -25,6 +25,7 @@ import json
 import logging
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable, Protocol
 
@@ -164,9 +165,39 @@ class FiatSettlement:
             earned[provider.id] = earned.get(provider.id, Decimal(0)) + count * Decimal(provider.price_per_step)
         return earned
 
+    def cancel_expired(self) -> list[str]:
+        """Cancel paid jobs that reached their deadline without ever starting, so the sweep refunds them. Without this such a job stays
+        OPEN for ever and the customer's money stays held: the deadline otherwise only stops a device being chosen.
+
+        Only a job whose order the Platform says is HELD is touched. A chain job (no order) belongs to the escrow, which has its own
+        deadline refund. Returns the jobs it cancelled."""
+        now = datetime.now(timezone.utc)
+        with Session(self.engine) as session:
+            expired = [job.id for job in session.scalars(select(Job).where(Job.state == JobState.OPEN.value))
+                       if (job.deadline if job.deadline.tzinfo else job.deadline.replace(tzinfo=timezone.utc)) < now]
+        cancelled = []
+        for job_id in expired:
+            try:
+                if self.platform.order(job_id).get("status") != "HELD":
+                    continue
+                with Session(self.engine) as session:
+                    job = session.get(Job, job_id)
+                    if job is None or job.state != JobState.OPEN.value:
+                        continue
+                    job_service.transition(session, job, JobState.CANCELLED, reason="deadline passed before any device took the job",
+                                           actor="fiat-settlement")
+                    session.commit()
+                cancelled.append(job_id)
+            except NoOrder:
+                continue
+            except Exception:
+                log.exception("could not cancel expired job %s", job_id)
+        return cancelled
+
     def sweep(self) -> dict[str, int]:
         """Run on a timer: finish ended jobs whose first attempt failed. Jobs the Platform does not know are skipped quickly."""
         counts = {"settled": 0, "refunded": 0, "not-fiat": 0, "error": 0}
+        self.cancel_expired()  # they are then among the ended jobs below
         with Session(self.engine) as session:
             ids = list(session.scalars(select(Job.id).where(Job.state.in_(ENDED))))
         for job_id in ids:
