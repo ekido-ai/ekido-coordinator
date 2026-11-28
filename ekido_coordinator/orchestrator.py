@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Protocol
 
@@ -35,6 +35,7 @@ DEFAULT_PROBATION_STEPS = 50
 # How many times a job's final checkpoint may fail evaluation (for reasons other than the recipe's quality bar) before
 # the job is stopped rather than retrained. Recipe-quality failures refund straight away and don't count here.
 MAX_FINAL_EVALUATIONS = 3
+MIN_FAILED_ASKINGS = 3  # askings without a quorum before a job past its deadline counts as stuck
 
 class AgentLink(Protocol):
     """How the orchestrator reaches providers. The gateway implements it, and tests fake it. All calls block."""
@@ -72,6 +73,7 @@ class Orchestrator:
         self.quality = quality
         self._evaluating: set[str] = set()  # jobs whose final check is being asked right now
         self._evaluating_lock = threading.Lock()
+        self._reported_stuck: set[str] = set()  # stuck jobs already named to the operator since the last restart
         self._placing: set[str] = set()  # jobs whose first placement is running right now (probes take a while)
         self._placing_lock = threading.Lock()
         self._seen_online: dict[str, set[str]] = {}  # waiting job -> providers that were connected at the last look
@@ -583,6 +585,42 @@ class Orchestrator:
         for thread in threads:
             thread.start()
         return threads
+
+    def end_stuck_checks(self, after_hours: float) -> list[str]:
+        """Looks for jobs whose final check cannot succeed: VALIDATING, past the deadline, and asked at least MIN_FAILED_ASKINGS times
+        without a quorum. Each is logged for the operator. With `after_hours` above zero, one that is that long past its deadline is ended
+        as FAILED, which refunds the customer. Returns the jobs ended.
+
+        With `after_hours` at 0 (the default) nothing is ended: ending money-holding jobs is the operator's choice. A verdict that arrives
+        after a job was ended changes nothing (on_final_verdict looks at the state first)."""
+        ended = []
+        now = datetime.now(timezone.utc)
+        with Session(self.engine) as session:
+            waiting = list(session.scalars(select(Job.id).where(Job.state == JobState.VALIDATING.value)))
+        for job_id in waiting:
+            try:
+                with Session(self.engine) as session:
+                    job = session.get(Job, job_id)
+                    if job.state != JobState.VALIDATING.value or self._seconds_left(job) > 0:
+                        continue
+                    failed = sum(1 for e in events_after(session, job_id, 0)
+                                 if e["type"] == "failure.warning" and e["data"].get("rule") == "NO_VERIFIER_QUORUM")
+                    if failed < MIN_FAILED_ASKINGS:
+                        continue
+                    overdue = timedelta(seconds=-self._seconds_left(job))
+                    if job_id not in self._reported_stuck:
+                        self._reported_stuck.add(job_id)
+                        log.error("job %s: final check has no quorum after %d askings and is %.0f hours past its deadline; the money stays held. "
+                                  "See the verifiers' log for why they refuse it (RUNBOOK, stuck final check).", job_id, failed, overdue.total_seconds() / 3600)
+                    if after_hours <= 0 or overdue < timedelta(hours=after_hours):
+                        continue
+                    job_service.transition(session, job, JobState.FAILED, reason="the final check could not be completed", actor="coordinator")
+                    self._emit(session, "failure.warning", job_id, {"rule": "CHECK_ABANDONED", "detail": f"no quorum after {failed} askings"})
+                ended.append(job_id)
+                self._notify_finished(job_id)  # a rupee job is refunded here, or by the fiat sweep if the Platform is down
+            except Exception:
+                log.exception("could not look at the stuck job %s", job_id)
+        return ended
 
     def evaluate_final(self, job_id: str) -> str:
         """Asks the verifiers about a VALIDATING job's last checkpoint and applies their answer. Safe to call again: a job

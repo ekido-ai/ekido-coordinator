@@ -93,6 +93,9 @@ class Settings(BaseSettings):
     verifier_addresses: str = ""  # Comma-separated. Empty means no quality gate, so jobs stop at VALIDATING.
     verifier_quorum: int = 2
     final_evaluation_timeout_seconds: float = 1800.0  # how long one asking of the final check waits for a quorum
+    # A job whose final check cannot succeed (past its deadline, no quorum after several askings) is ended and refunded this many hours
+    # after its deadline. 0 (default): never ended automatically, only logged for the operator.
+    abandon_stuck_checks_after_hours: float = Field(default=0.0, ge=0)
     # Chain settings. With no RPC_URL or ESCROW_ADDRESS, the coordinator runs with no chain.
     rpc_url: str = ""
     chain_id: int = 84532
@@ -391,6 +394,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
             while True:  # asks again about jobs whose final check got no quorum, or that a restart interrupted
                 await asyncio.sleep(60)
                 try:
+                    await asyncio.to_thread(gateway.orchestrator.end_stuck_checks, settings.abandon_stuck_checks_after_hours)
                     await asyncio.to_thread(gateway.orchestrator.retry_final_checks)
                 except Exception:
                     logging.getLogger(__name__).exception("final evaluation sweep failed")
