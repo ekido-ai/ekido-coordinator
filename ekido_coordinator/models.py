@@ -143,6 +143,9 @@ class Proof(Timestamped, Base):
     terms_hash: Mapped[str] = mapped_column(String(64))
     verdict_hash: Mapped[str] = mapped_column(String(64))
     payouts: Mapped[dict] = mapped_column(JSON)
+    # 32 random bytes in hex (core #99): the proof record's payouts_hash is sha256(salt || payouts). Only the operator and the paid
+    # providers may see it; the customer's proof never carries it. NULL only for a row from before salting (the batcher refuses it).
+    payouts_salt: Mapped[str | None] = mapped_column(String(64))
     batch_id: Mapped[str | None] = mapped_column(ForeignKey("proof_batches.id"), index=True)
     leaf_index: Mapped[int | None] = mapped_column(Integer)
 

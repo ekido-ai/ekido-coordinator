@@ -204,6 +204,126 @@ class CrashSafetyTests(Base):
         self.assertFalse(verify_on_chain(self.session, self.chain, "job-0000"))
 
 
+class SaltTests(Base):
+    """core #99: a customer who holds their record cannot hash guessed splits to learn which providers trained their job."""
+
+    SPLIT = {"0x" + "a1" * 20: 6_300, "0x" + "b2" * 20: 2_700}
+
+    def record(self, job="job-salt", split=None, **extra):
+        return record_proof(self.session, job_id=job, terms_hash=T, verdict_hash=V, payouts=split or self.SPLIT, **extra)
+
+    def test_every_proof_gets_its_own_random_32_byte_salt(self):
+        a, b = self.record("job-a"), self.record("job-b")  # the same split, two jobs
+        self.assertEqual((len(bytes.fromhex(a.payouts_salt)), len(bytes.fromhex(b.payouts_salt))), (32, 32))
+        self.assertNotEqual(a.payouts_salt, b.payouts_salt)
+        self.assertNotEqual(proof_batcher._record(a)["payouts_hash"], proof_batcher._record(b)["payouts_hash"])  # same split, different record
+
+    def test_recording_again_keeps_the_salt_and_a_different_salt_is_a_different_proof(self):
+        first = self.record()
+        self.assertEqual(self.record().payouts_salt, first.payouts_salt)
+        self.assertEqual(self.record(salt=bytes.fromhex(first.payouts_salt)).id, first.id)
+        with self.assertRaises(ProofError):
+            self.record(salt=core_proofs.new_salt())
+
+    def test_the_customers_proof_carries_neither_the_salt_nor_the_split(self):
+        proof = self.record("job-x1")
+        self.add(2)
+        self.batcher.run_once()
+        text = json.dumps(proof_for_job(self.session, "job-x1"))
+        for secret in (proof.payouts_salt, *self.SPLIT, "6300", "2700", "salt"):
+            self.assertNotIn(secret, text)
+
+    def test_a_customer_cannot_confirm_a_guessed_split_from_their_record(self):
+        proof = self.record()
+        record = proof_batcher._record(proof)
+        wallets = ["0x" + f"{n:02x}" * 20 for n in (0xA1, 0xB2, 0xC3, 0xD4)]
+        for a in wallets:
+            for b in wallets:
+                if a != b:
+                    for guessed_salt in (bytes(range(1, 33)), bytes([7]) * 32):  # without the real salt, even the right split does not match
+                        self.assertNotEqual(core_proofs.payouts_hash({a: 6_300, b: 2_700}, guessed_salt), record["payouts_hash"])
+
+    def test_the_operator_and_a_paid_provider_get_the_salt_and_can_check_the_record(self):
+        proof = self.record()
+        record = proof_batcher._record(proof)
+        for asking in (None, "0x" + "a1" * 20, "0x" + "b2" * 20):
+            with self.subTest(payee=asking):
+                evidence = proof_batcher.payout_evidence(self.session, "job-salt", asking)
+                self.assertEqual(evidence["payouts"], self.SPLIT)
+                self.assertTrue(core_proofs.verify_payouts(record, evidence["payouts"], bytes.fromhex(evidence["salt"])))
+
+    def test_someone_who_was_not_paid_and_unknown_jobs_get_nothing(self):
+        self.record()
+        self.assertIsNone(proof_batcher.payout_evidence(self.session, "job-salt", "0x" + "c3" * 20))
+        self.assertIsNone(proof_batcher.payout_evidence(self.session, "no-such-job"))
+        self.assertIsNone(proof_batcher.payout_evidence(self.session, "no-such-job", "0x" + "a1" * 20))
+
+    def test_a_proof_from_before_salting_is_refused_not_hashed_without_a_salt(self):
+        old = Proof(job_id="job-old", terms_hash=T, verdict_hash=V, payouts={"a": 5}, payouts_salt=None)
+        self.session.add(old)
+        self.session.commit()
+        with self.assertRaises(ProofError):
+            self.batcher.run_once()
+        self.assertEqual(self.chain.sent, 0)
+        with self.assertRaises(ProofError):
+            record_proof(self.session, job_id="job-old", terms_hash=T, verdict_hash=V, payouts={"a": 5})
+        self.assertIsNone(proof_batcher.payout_evidence(self.session, "job-old"))
+
+    def test_a_proof_that_is_batched_still_verifies_on_chain_with_salted_hashes(self):
+        self.add(4)
+        self.batcher.run_once()
+        for i in range(4):
+            self.assertTrue(verify_on_chain(self.session, self.chain, f"job-{i:04d}"))
+
+
+try:
+    from alembic import command as _alembic_command  # not installed in every CI job; here the repo's own alembic/ folder can shadow it
+except ImportError:
+    _alembic_command = None
+
+
+@unittest.skipIf(_alembic_command is None, "needs alembic installed (the Postgres CI job runs every migration up and down)")
+class MigrationTests(unittest.TestCase):
+    """0008 adds the salt column: unbatched proofs get a salt, and the upgrade stops if one is already in a batch."""
+
+    def upgrade_to(self, revision, url):
+        command = _alembic_command
+        from alembic.config import Config
+
+        config = Config(str(Path(__file__).resolve().parents[1] / "alembic" / "alembic.ini"))
+        config.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "alembic"))
+        config.set_main_option("sqlalchemy.url", url)
+        os.environ["DATABASE_URL"] = url
+        command.upgrade(config, revision)
+        return config
+
+    def test_unbatched_proofs_get_a_salt_and_a_batched_one_stops_the_upgrade(self):
+        import tempfile
+
+        from sqlalchemy import create_engine, text
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            url = f"sqlite:///{Path(directory, 'm.db').as_posix()}"
+            self.upgrade_to("0007", url)
+            engine = create_engine(url)
+            with engine.begin() as connection:
+                connection.execute(text("INSERT INTO proofs (id, created_at, job_id, terms_hash, verdict_hash, payouts) VALUES ('p1', '2026-11-28', 'job-1', :t, :v, '{\"a\": 5}')"), {"t": T, "v": V})
+            self.upgrade_to("0008", url)
+            with engine.begin() as connection:
+                salt = connection.execute(text("SELECT payouts_salt FROM proofs WHERE id = 'p1'")).scalar()
+            self.assertEqual(len(bytes.fromhex(salt)), 32)
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            url = f"sqlite:///{Path(directory, 'm.db').as_posix()}"
+            self.upgrade_to("0007", url)
+            engine = create_engine(url)
+            with engine.begin() as connection:
+                connection.execute(text("INSERT INTO proof_batches (id, created_at, root, count, status) VALUES ('b1', '2026-11-28', :r, 1, 'PENDING')"), {"r": "e" * 64})
+                connection.execute(text("INSERT INTO proofs (id, created_at, job_id, terms_hash, verdict_hash, payouts, batch_id, leaf_index) VALUES ('p1', '2026-11-28', 'job-1', :t, :v, '{\"a\": 5}', 'b1', 0)"), {"t": T, "v": V})
+            with self.assertRaises(RuntimeError):
+                self.upgrade_to("0008", url)
+
+
 ANVIL = shutil.which("anvil") or str(Path.home() / "tools" / "foundry-1.9.0" / "bin" / "anvil.exe")
 ARTIFACT = Path(os.environ.get("ANCHOR_ARTIFACT") or Path(__file__).resolve().parents[2] / "ekido-contracts" / "out" / "ProofAnchor.sol" / "ProofAnchor.json")
 # Anvil's well-known test accounts (public, worthless).

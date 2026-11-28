@@ -11,3 +11,8 @@ Part of [Ekido](https://github.com/ekido-ai): your own small AI model, trained o
 - Every number we quote is measured and has its raw file.
 
 Licence: all rights reserved (see LICENSE).
+
+## Proof salts (core #99)
+
+Migration `0008_proof_payouts_salt` adds a random salt per proof. Before upgrading a server, check `select count(*), count(batch_id) from coordinator.proofs`: the upgrade stops, and so does the service, if any proof is already in a batch. Downgrading drops the column and the salts for good, after which the stored proof records can no longer be reproduced; restore from a backup instead of downgrading once proofs exist.
+
