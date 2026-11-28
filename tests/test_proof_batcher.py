@@ -284,7 +284,7 @@ except ImportError:
 
 @unittest.skipIf(_alembic_command is None, "needs alembic installed (the Postgres CI job runs every migration up and down)")
 class MigrationTests(unittest.TestCase):
-    """0007 adds the salt column: unbatched proofs get a salt, and the upgrade stops if one is already in a batch."""
+    """0008 adds the salt column: unbatched proofs get a salt, and the upgrade stops if one is already in a batch."""
 
     def upgrade_to(self, revision, url):
         command = _alembic_command
@@ -304,24 +304,24 @@ class MigrationTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             url = f"sqlite:///{Path(directory, 'm.db').as_posix()}"
-            self.upgrade_to("0006", url)
+            self.upgrade_to("0007", url)
             engine = create_engine(url)
             with engine.begin() as connection:
                 connection.execute(text("INSERT INTO proofs (id, created_at, job_id, terms_hash, verdict_hash, payouts) VALUES ('p1', '2026-11-28', 'job-1', :t, :v, '{\"a\": 5}')"), {"t": T, "v": V})
-            self.upgrade_to("0007", url)
+            self.upgrade_to("0008", url)
             with engine.begin() as connection:
                 salt = connection.execute(text("SELECT payouts_salt FROM proofs WHERE id = 'p1'")).scalar()
             self.assertEqual(len(bytes.fromhex(salt)), 32)
 
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             url = f"sqlite:///{Path(directory, 'm.db').as_posix()}"
-            self.upgrade_to("0006", url)
+            self.upgrade_to("0007", url)
             engine = create_engine(url)
             with engine.begin() as connection:
                 connection.execute(text("INSERT INTO proof_batches (id, created_at, root, count, status) VALUES ('b1', '2026-11-28', :r, 1, 'PENDING')"), {"r": "e" * 64})
                 connection.execute(text("INSERT INTO proofs (id, created_at, job_id, terms_hash, verdict_hash, payouts, batch_id, leaf_index) VALUES ('p1', '2026-11-28', 'job-1', :t, :v, '{\"a\": 5}', 'b1', 0)"), {"t": T, "v": V})
             with self.assertRaises(RuntimeError):
-                self.upgrade_to("0007", url)
+                self.upgrade_to("0008", url)
 
 
 ANVIL = shutil.which("anvil") or str(Path.home() / "tools" / "foundry-1.9.0" / "bin" / "anvil.exe")

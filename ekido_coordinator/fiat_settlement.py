@@ -107,9 +107,11 @@ class FiatSettlement:
         self.engine, self.platform = engine, platform
 
     def on_job_finished(self, job_id: str) -> str:
-        """Returns 'settled', 'refunded' or 'not-fiat'. Raises when the Platform cannot be reached, so the caller logs it."""
+        """Returns 'settled', 'refunded', 'not-fiat', or 'done' for a job already closed. Raises when the Platform cannot be reached, so the caller logs it."""
         with Session(self.engine) as session:
             job = session.get(Job, job_id)
+            if job is not None and job.state in (JobState.SETTLED.value, JobState.REFUNDED.value):
+                return "done"  # already recorded; a second notification changes nothing
             if job is None or job.state not in ENDED:
                 raise ValueError(f"job {job_id} has not ended")
             state = job.state
@@ -117,16 +119,37 @@ class FiatSettlement:
         try:
             if state != JobState.COMPLETED.value:
                 self.platform.refund(job_id)
+                self._close(job_id, "refunded")  # FAILED becomes REFUNDED; a CANCELLED job stays cancelled
                 return "refunded"
             info = self.platform.order(job_id)
             split = split_paise(int(info["provider_budget_paise"]), payouts)
             if not split:  # a passed job that earned nothing: nobody to pay, so the customer gets it back
                 self.platform.refund(job_id)
+                self._close(job_id, "refunded")
                 return "refunded"
             self.platform.settle(job_id, split)
+            self._close(job_id, "settled")
             return "settled"
         except NoOrder:
             return "not-fiat"
+
+    def _close(self, job_id: str, outcome: str) -> None:
+        """Record on the job that its money is done with, only after the Platform has confirmed it.
+
+        Without this a rupee job that passed stays COMPLETED for ever: it never counts as ended, so "delete my data" is refused, its key is
+        never destroyed and its page keeps saying it is being checked. The on-chain rail does the same in `SettlementService`."""
+        steps = {
+            (JobState.COMPLETED.value, "settled"): (JobState.SETTLED,),
+            (JobState.COMPLETED.value, "refunded"): (JobState.DISPUTED, JobState.REFUNDED),  # the state machine has no direct step
+            (JobState.FAILED.value, "refunded"): (JobState.REFUNDED,),
+        }
+        with Session(self.engine) as session:
+            job = session.get(Job, job_id)
+            targets = steps.get((job.state, outcome), ()) if job is not None else ()
+            for target in targets:
+                job_service.transition(session, job, target, reason=f"Rupee payment {outcome} by the Platform", actor="fiat-settlement")
+            if targets:
+                session.commit()
 
     def _earned(self, session: Session, job: Job) -> dict[str, Decimal]:
         tip = job_service.latest_accepted_checkpoint(session, job)
