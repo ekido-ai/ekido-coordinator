@@ -614,7 +614,7 @@ class Orchestrator:
                                   "See the verifiers' log for why they refuse it (RUNBOOK, stuck final check).", job_id, failed, overdue.total_seconds() / 3600)
                     if after_hours <= 0 or overdue < timedelta(hours=after_hours):
                         continue
-                    job_service.transition(session, job, JobState.FAILED, reason="the final check could not be completed", actor="coordinator")
+                    self._move(session, job, JobState.FAILED, "the final check could not be completed")  # also records it on the timeline
                     self._emit(session, "failure.warning", job_id, {"rule": "CHECK_ABANDONED", "detail": f"no quorum after {failed} askings"})
                 ended.append(job_id)
                 self._notify_finished(job_id)  # a rupee job is refunded here, or by the fiat sweep if the Platform is down

@@ -36,6 +36,8 @@ class StuckFinalCheck(Fixture):
             self.assertEqual(self.orch.end_stuck_checks(6), [self.job_id])
         self.assertIn(self.job_id, "".join(logs.output))
         self.assertEqual((self.state(), self.finished), ("FAILED", [self.job_id]))
+        moves = [e["data"] for e in self.events("job.state_changed") if e["data"].get("to") == "FAILED"]
+        self.assertEqual(moves, [{"from": "VALIDATING", "to": "FAILED", "reason": "the final check could not be completed"}])  # on the timeline
         self.assertEqual(self.orch.end_stuck_checks(6), [])
         self.assertEqual(self.orch.on_final_verdict(self.job_id, "a" * 64, "PASS"), "FAILED")  # a late verdict changes nothing
 
