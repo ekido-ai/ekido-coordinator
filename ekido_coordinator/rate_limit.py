@@ -19,6 +19,11 @@ from dataclasses import dataclass
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 READ_METHODS = {"GET", "HEAD", "OPTIONS"}
+# A verifier on another machine polls about once a second, with a session token, so the per-address write limit would refuse it
+# (ekido-internal#193). Its routes are not limited per address, **except `/verifier/session`**: that one is open to anyone and checks a
+# signature (real work), so it keeps the limit. A verifier makes a session once and reuses the token.
+VERIFIER_PREFIX = "/verifier/"
+VERIFIER_LIMITED = ("/verifier/session",)
 MAX_TRACKED = 50_000
 
 
@@ -84,6 +89,9 @@ class RateLimiter:
             await self.app(scope, receive, send)
             return
         key = client_key(scope)
+        path = scope.get("path", "")
+        if key is not None and path.startswith(VERIFIER_PREFIX) and not path.startswith(VERIFIER_LIMITED):
+            key = None  # a signed-in verifier: see VERIFIER_PREFIX
         if key is None:
             await self.app(scope, receive, send)
             return
