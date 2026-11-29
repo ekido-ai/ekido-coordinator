@@ -33,6 +33,55 @@ def app_with(clock, reads=3, writes=2):
     return app
 
 
+def verifier_app(clock):
+    app = FastAPI()
+
+    @app.post("/verifier/session")
+    def session():
+        return {"ok": True}
+
+    @app.post("/verifier/tasks/claim")
+    def claim():
+        return {"ok": True}
+
+    @app.post("/verifier/verdicts")
+    def verdicts():
+        return {"ok": True}
+
+    @app.post("/other")
+    def other():
+        return {"ok": True}
+
+    app.add_middleware(RateLimiter, reads_per_minute=3, writes_per_minute=2, clock=clock)
+    return app
+
+
+class VerifierRoutes(unittest.TestCase):
+    """Remote verifiers poll every second (ekido-internal#193)."""
+
+    def test_a_remote_verifier_is_not_limited_on_its_polling_routes(self):
+        c = TestClient(verifier_app(Clock()), client=("203.0.113.9", 1))
+        for path in ("/verifier/tasks/claim", "/verifier/verdicts"):
+            self.assertEqual({c.post(path).status_code for _ in range(50)}, {200}, path)
+
+    def test_the_session_route_keeps_the_limit_because_anyone_can_call_it(self):
+        c = TestClient(verifier_app(Clock()), client=("203.0.113.9", 1))
+        self.assertEqual([c.post("/verifier/session").status_code for _ in range(3)], [200, 200, 429])
+
+    def test_everything_else_is_still_limited_and_a_lookalike_path_is_not_exempt(self):
+        clock = Clock()
+        c = TestClient(verifier_app(clock), client=("203.0.113.9", 1))
+        self.assertEqual([c.post("/other").status_code for _ in range(3)], [200, 200, 429])
+        app = verifier_app(clock)
+
+        @app.post("/verifierx/tasks")
+        def lookalike():
+            return {"ok": True}
+
+        c2 = TestClient(app, client=("203.0.113.10", 1))
+        self.assertEqual([c2.post("/verifierx/tasks").status_code for _ in range(3)], [200, 200, 429])
+
+
 class RateLimitTest(unittest.TestCase):
     def test_reads_and_writes_have_separate_budgets(self):
         clock = Clock()
