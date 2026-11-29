@@ -65,6 +65,7 @@ class QuorumQuality:
         # the checks that recovery waits on.
         self.final_timeout = final_timeout_seconds or timeout_seconds
         self.tasks: dict[str, EvaluationTask] = {}
+        self.last_poll: dict[str, float] = {}  # verifier -> when it last asked for work (monotonic); in memory, empty after a restart
         self.decided_reports: dict[tuple[str, str], list[dict]] = {}  # (job, checkpoint) -> signed reports.
         self.lock = threading.Lock()
         self.on_report = None  # Set by the app, to show each verifier's result on the dashboard.
@@ -90,6 +91,7 @@ class QuorumQuality:
         if verifier not in self.verifiers:
             raise PermissionError("not an allowlisted verifier")
         with self.lock:
+            self.last_poll[verifier] = monotonic()
             for task in self.tasks.values():
                 now = monotonic()
                 claimed_at = task.claimed_at.get(verifier)
@@ -105,6 +107,14 @@ class QuorumQuality:
                         "is_final": task.is_final,
                     }
         return None
+
+    def poll_status(self, within_seconds: float = 300.0) -> dict:
+        """How many verifiers asked for work recently, against the quorum. Counts only, no address: for the monitor, which alerts when fewer
+        than a quorum are polling. Right after a restart nobody has polled yet, which is true for a few seconds until they reconnect."""
+        now = monotonic()
+        with self.lock:
+            recent = sum(1 for seen in self.last_poll.values() if now - seen <= within_seconds)
+        return {"quorum": self.quorum, "verifiers": len(self.verifiers), "polled_recently": recent, "within_seconds": within_seconds}
 
     def is_working_on(self, verifier: str, job_id: str) -> bool:
         """True while this verifier holds a claimed, undecided evaluation of this job that it has not reported on yet. That is the only

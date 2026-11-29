@@ -484,6 +484,13 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
 
         return logs_since(session, "escrow+registry", max(from_block, 0), min(max(limit, 1), 10_000))
 
+    @app.get("/verifiers/status")
+    def verifiers_status(within_seconds: float = 300.0) -> dict[str, Any]:
+        """Operator only (not a public path): how many verifiers polled recently. Does not gate /readyz, so a deploy never waits on it."""
+        if not isinstance(quality, QuorumQuality):
+            return {"quorum": None, "verifiers": 0, "polled_recently": 0, "within_seconds": within_seconds}
+        return quality.poll_status(min(max(within_seconds, 1.0), 86_400.0))
+
     @app.get("/readyz")
     def readyz(session: Session = Depends(get_session)) -> JSONResponse:
         """Deep readiness for monitoring: everything a job and a payout depend on. 503 if any part is unhealthy.
