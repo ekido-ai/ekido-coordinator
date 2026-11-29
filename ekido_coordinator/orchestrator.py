@@ -569,6 +569,21 @@ class Orchestrator:
         with Session(self.engine) as session:
             return list(session.scalars(select(Job.id).where(Job.state == JobState.VALIDATING.value)))
 
+    def retry_final_checks(self) -> list[threading.Thread]:
+        """Asks again about every job waiting for its final check, each in its own thread. One asking blocks until a quorum or the
+        timeout, so asking one after another let a job whose check can never finish hold up all the others for the whole timeout, every
+        round. evaluate_final leaves a job already being checked alone, so calling this again is safe."""
+        def ask(job_id: str) -> None:
+            try:
+                self.evaluate_final(job_id)
+            except Exception:
+                log.exception("final evaluation retry failed for job %s", job_id)
+
+        threads = [threading.Thread(target=ask, args=(job_id,), daemon=True, name=f"final-check-{job_id[:8]}") for job_id in self.pending_evaluations()]
+        for thread in threads:
+            thread.start()
+        return threads
+
     def evaluate_final(self, job_id: str) -> str:
         """Asks the verifiers about a VALIDATING job's last checkpoint and applies their answer. Safe to call again: a job
         already being checked, or no longer VALIDATING, is left alone. The sweeper calls it for jobs whose check got no

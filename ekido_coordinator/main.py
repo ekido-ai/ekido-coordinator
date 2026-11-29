@@ -391,8 +391,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
             while True:  # asks again about jobs whose final check got no quorum, or that a restart interrupted
                 await asyncio.sleep(60)
                 try:
-                    for job_id in await asyncio.to_thread(gateway.orchestrator.pending_evaluations):
-                        await asyncio.to_thread(gateway.orchestrator.evaluate_final, job_id)
+                    await asyncio.to_thread(gateway.orchestrator.retry_final_checks)
                 except Exception:
                     logging.getLogger(__name__).exception("final evaluation sweep failed")
 
