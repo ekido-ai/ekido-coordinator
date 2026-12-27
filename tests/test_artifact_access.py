@@ -1,5 +1,4 @@
-"""A device may fetch only the files of the job it is running, or is being tried out for. Anyone can join as a provider, and a job's
-public page shows its dataset's hash, so without this a stranger could fetch a customer's rows (or model) by that hash."""
+"""A device may fetch only the files of the job it is running, or is being tried out for."""
 
 try:  # job keys need a wrapper; see wrapper_setup.py
     import wrapper_setup  # noqa: F401
@@ -110,7 +109,7 @@ class ArtifactAccess(unittest.TestCase):
         with patch.object(self.gateway, "_send_blocking"):
             self.gateway.stop_run(self.runner, self.job, self.token)
         self.assertEqual(self.get(self.runner, WEIGHTS), 403)
-        # A dishonest device could name another customer's dataset as a file of its own checkpoint and be handed it on a resume.
+        # A checkpoint's file list never opens a dataset.
         start({"optimizer.safetensors": {"sha256": sha(OTHER_ROWS), "bytes": len(OTHER_ROWS)}})
         self.assertEqual(self.get(self.runner, OTHER_ROWS), 403)
 
