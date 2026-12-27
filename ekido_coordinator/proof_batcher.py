@@ -138,7 +138,7 @@ class Batcher:
     def run_once(self) -> ProofBatch | None:
         """Finish a pending batch if there is one, else batch and anchor what is waiting. None means nothing to do."""
         with Session(self.engine) as session:
-            batch = session.scalar(select(ProofBatch).where(ProofBatch.status == PENDING).order_by(ProofBatch.created_at))
+            batch = session.scalar(select(ProofBatch).where(ProofBatch.status == PENDING).order_by(ProofBatch.created_at).limit(1))
             if batch is None:
                 batch = self._form_batch(session)
             if batch is None:

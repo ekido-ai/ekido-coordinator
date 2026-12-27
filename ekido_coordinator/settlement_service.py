@@ -24,6 +24,7 @@ from ekido_core.signing import order_signatures, recover_verdict_signer
 
 from . import jobs as job_service
 from .chain import ChainError, EscrowClient
+from .quality_service import reports_for
 from .models import Checkpoint, Job, JobBinding, ProviderKeyProof, Settlement, SettlementProposal, Wallet
 
 DEADLINE_TOLERANCE_SECONDS = 60  # For clock differences between the client, this server and the chain.
@@ -151,7 +152,7 @@ class SettlementService:
             if job.state == JobState.COMPLETED.value:
                 tip = job_service.latest_accepted_checkpoint(session, job)
                 chain = job_service.accepted_lineage(session, tip)
-                reports = self.quality.decided_reports.get((job.id, tip.manifest_hash), []) if self.quality else []
+                reports = reports_for(self.quality, session, job.id, [tip.manifest_hash]).get(tip.manifest_hash, [])
                 if not reports:
                     raise RuntimeError(f"no verifier reports for the final checkpoint of {job.id}")
                 payouts, refund = self._payouts(session, chain, budget, job.spec)
@@ -187,7 +188,7 @@ class SettlementService:
                     for candidate in session.scalars(select(Checkpoint).where(
                             Checkpoint.job_id == job.id, Checkpoint.state == "REJECTED",
                             Checkpoint.logical_step == job.spec["total_logical_steps"]).order_by(Checkpoint.created_at.desc())):
-                        reports = self.quality.decided_reports.get((job.id, candidate.manifest_hash), [])
+                        reports = reports_for(self.quality, session, job.id, [candidate.manifest_hash]).get(candidate.manifest_hash, [])
                         if reports and all(r.get("is_final") is True and r.get("verdict") == "FAIL"
                                            and r.get("checkpoint_hash") == candidate.manifest_hash for r in reports):
                             binding = session.scalar(select(JobBinding).where(JobBinding.job_id == job.id))
@@ -227,8 +228,7 @@ class SettlementService:
             return 0
         self._resume_attested()
         with Session(self.engine) as session:
-            records = list(session.execute(select(Settlement, SettlementProposal, Job).join(SettlementProposal, SettlementProposal.job_id == Settlement.job_id).join(Job, Job.id == Settlement.job_id).where(Settlement.status == "AWAITING_SIGNATURES")))
-            snapshots = [(row.job_id, row.verdict, proposal.inputs, job.onchain_id, job.state) for row, proposal, job in records]
+            snapshots = session.execute(select(Settlement.job_id, Settlement.verdict, SettlementProposal.inputs, Job.onchain_id, Job.state).select_from(Settlement).join(SettlementProposal, SettlementProposal.job_id == Settlement.job_id).join(Job, Job.id == Settlement.job_id).where(Settlement.status == "AWAITING_SIGNATURES")).all()
         restored = 0
         for job_id, stored_verdict, inputs, onchain_id, job_state in snapshots:
             with self.lock:
@@ -281,11 +281,9 @@ class SettlementService:
         """Expose signed manifests and known wallet delegations; missing history stays missing."""
         signers = {(checkpoint.signer or "").lower() for checkpoint in chain}
         proofs = session.scalars(select(ProviderKeyProof).where(ProviderKeyProof.key.in_(signers)))
-        handovers = {}
-        for checkpoint in chain[:-1]:
-            reports = self.quality.decided_reports.get((checkpoint.job_id, checkpoint.manifest_hash), []) if self.quality else []
-            if reports:
-                handovers[checkpoint.manifest_hash] = reports
+        hashes = [checkpoint.manifest_hash for checkpoint in chain[:-1]]
+        saved = reports_for(self.quality, session, chain[0].job_id, hashes) if hashes else {}
+        handovers = {digest: saved[digest] for digest in hashes if saved.get(digest)}
         return {
             "manifests": [checkpoint.manifest for checkpoint in chain],
             "delegations": {proof.key: {"provider_id": proof.provider_id, "signature": proof.signature} for proof in proofs},

@@ -182,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     settings = Settings()
     blobs = S3Blobs(settings.artifact_s3_bucket, region=settings.artifact_s3_region or None) if settings.artifact_s3_bucket else None
-    summary = run(create_engine_for(settings.database_url), ArtifactStore(Path(settings.artifact_dir)), apply=args.apply, blobs=blobs)
+    summary = run(create_engine_for(settings.database_url, settings), ArtifactStore(Path(settings.artifact_dir)), apply=args.apply, blobs=blobs)
     print(json.dumps(summary))
     return 0
 

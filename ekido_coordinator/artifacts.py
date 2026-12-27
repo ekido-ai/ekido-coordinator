@@ -221,6 +221,10 @@ class S3Blobs:
     def exists(self, digest: str) -> bool:
         return self._head(digest) is not None
 
+    def size_of(self, digest: str) -> int | None:
+        head = self._head(digest)
+        return head["ContentLength"] if head is not None else None
+
     def modified_at(self, digest: str) -> datetime:
         head = self._head(digest)
         if head is None:

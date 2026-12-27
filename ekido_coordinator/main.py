@@ -5,15 +5,17 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import logging
 import os
 import re
 import shutil
 import secrets
+import tempfile
 import threading
 import time
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -26,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import and_, create_engine, func, or_, select, update
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer, load_only
 from sqlalchemy.pool import StaticPool
 
 from ekido_core.canonical import document_hash
@@ -46,12 +48,12 @@ from .rate_limit import RateLimiter, TokenBuckets, client_key
 from .request_id import RequestApp
 from .trusted_proxies import Networks, parse_proxies, proxy_client
 from .artifacts import ArtifactError, ArtifactStore, S3Blobs, UploadBudget, UploadBudgetExceeded
-from .model_bundle import bundle as model_bundle
-from .events import EventBus, events_after, record_event
+from .model_bundle import ModelResponse, write_bundle
+from .events import EventBus, events_after, record_event, replay
 from .models import Base, Checkpoint, FaultInjection, GpuHardware, IdempotencyRecord, Job, JobBinding, Provider, ProviderKey, QualityDecision, RecoveryEvent, Settlement, Wallet
 from .rails import FIAT, chain_only, fiat_creation_problem, fiat_rail_enabled, is_fiat, still_paid
 from .orchestrator import Orchestrator, QualityLink
-from .quality_service import QuorumQuality
+from .quality_service import QuorumQuality, SavedReports
 
 FAULT_KINDS = ("KILL_CONTAINER", "KILL_AGENT", "HEARTBEAT_LOSS", "OOM", "DISCONNECT", "CORRUPT_CHECKPOINT", "CRASH_MID_CHECKPOINT", "POISON", "THERMAL_WARNING")
 
@@ -61,6 +63,10 @@ class Settings(BaseSettings):
 
     trusted_proxies: str = ""
     database_url: str = "sqlite://"
+    pool_size: int = Field(default=5, gt=0)
+    max_overflow: int = Field(default=10, ge=0)
+    pool_timeout: float = Field(default=30, gt=0)
+    pool_pre_ping: bool = True
     demo_mode: bool = False
     api_token: str = ""  # Lets another machine use the operator API. Empty means only this machine can.
     # How a job's encryption key is stored at rest (A12): "gcp-kms" on Google Cloud, "kms" on AWS, "local" for tests and a laptop.
@@ -99,7 +105,7 @@ class Settings(BaseSettings):
     verifier_addresses: str = ""  # Comma-separated. Empty means no quality gate, so jobs stop at VALIDATING.
     verifier_quorum: int = 2
     final_evaluation_timeout_seconds: float = Field(default=1800.0, gt=0, allow_inf_nan=False)  # initial wait before checking progress
-    final_evaluation_max_seconds: float = Field(default=7200.0, allow_inf_nan=False)
+    final_evaluation_max_seconds: float = Field(default=7200.0, gt=0, allow_inf_nan=False)
     # A job whose final check cannot succeed (past its deadline, no quorum after several askings) is ended and refunded this many hours
     # after its deadline. 0 (default): never ended automatically, only logged for the operator.
     abandon_stuck_checks_after_hours: float = Field(default=0.0, ge=0)
@@ -290,18 +296,19 @@ def job_view(job: Job) -> dict[str, Any]:
     }
 
 
-def create_engine_for(database_url: str) -> Engine:
-    kwargs: dict[str, Any] = {}
+def create_engine_for(database_url: str, settings: Settings | None = None) -> Engine:
     if database_url in ("sqlite://", "sqlite:///:memory:"):
-        kwargs = {"poolclass": StaticPool, "connect_args": {"check_same_thread": False}}
-    return create_engine(database_url, **kwargs)
+        return create_engine(database_url, poolclass=StaticPool, connect_args={"check_same_thread": False})
+    settings = settings or Settings(_env_file=None)
+    return create_engine(database_url, pool_size=settings.pool_size, max_overflow=settings.max_overflow,
+                         pool_timeout=settings.pool_timeout, pool_pre_ping=settings.pool_pre_ping)
 
 
 def create_app(settings: Settings | None = None, engine: Engine | None = None, quality: QualityLink | None = None) -> FastAPI:
     settings = settings or Settings()
     proxies = parse_proxies(settings.trusted_proxies)
     if engine is None:
-        engine = create_engine_for(settings.database_url)
+        engine = create_engine_for(settings.database_url, settings)
     # SQLite (tests, the old server): create any missing tables. Postgres: the schema belongs to the Alembic migrations
     # in apps/coordinator/alembic, which the service runs before it starts (ExecStartPre).
     if engine.dialect.name == "sqlite":
@@ -322,15 +329,18 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
     upload_budget = UploadBudget(settings.max_pending_upload_bytes)
     gateway.upload_budget = upload_budget
     if isinstance(quality, QuorumQuality):
+        quality.decided_reports = SavedReports(engine)
+        # The service can stop after a passed early check was saved and before its checkpoint was marked. The final check would then
+        # compare with an older checkpoint, and the verifiers would refuse the payout for ever.
         with Session(engine) as session:
-            for row in session.scalars(select(QualityDecision)).all():
-                quality.decided_reports[(row.job_id, row.checkpoint_hash)] = row.reports
-                # The service can stop after a passed early check was saved and before its checkpoint was marked. The final check would
-                # then compare with an older checkpoint, and the verifiers would refuse the payout for ever.
-                if row.reports and all(r.get("verdict") == "PASS" and r.get("is_final") is False for r in row.reports):
-                    session.execute(update(Checkpoint).where(Checkpoint.job_id == row.job_id, Checkpoint.manifest_hash == row.checkpoint_hash,
-                                                             Checkpoint.state.in_(("COMMITTED", "VERIFIED"))).values(state="ACCEPTED"))
-            session.commit()
+            waiting = session.execute(select(Checkpoint.id, QualityDecision.reports)
+                                      .join(QualityDecision, and_(QualityDecision.job_id == Checkpoint.job_id, QualityDecision.checkpoint_hash == Checkpoint.manifest_hash))
+                                      .where(Checkpoint.state.in_(("COMMITTED", "VERIFIED")))).all()
+            passed = [checkpoint_id for checkpoint_id, reports in waiting
+                      if reports and all(r.get("verdict") == "PASS" and r.get("is_final") is False for r in reports)]
+            if passed:
+                session.execute(update(Checkpoint).where(Checkpoint.id.in_(passed)).values(state="ACCEPTED"))
+                session.commit()
 
         def save_decision(job_id: str, checkpoint_hash: str, reports: list[dict]) -> None:
             with Session(engine) as session:
@@ -472,9 +482,10 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
 
     def require_artifact_token(authorization: str | None = Header(default=None)) -> str:
         token = (authorization or "").removeprefix("Bearer ").strip()
-        if token not in gateway.upload_tokens:
+        owner = gateway.upload_tokens.get(token)
+        if owner is None:
             raise HTTPException(status_code=401, detail="a valid artifact token is required")
-        return gateway.upload_tokens[token]
+        return owner
 
     def get_session():
         with Session(engine) as session:
@@ -503,6 +514,10 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         if job is None:
             raise HTTPException(status_code=404, detail="job not found")
         return job
+
+    def require_job(session: Session, job_id: str) -> None:
+        if session.get(Job, job_id, options=[load_only(Job.id)]) is None:
+            raise HTTPException(status_code=404, detail="job not found")
 
     @app.get("/healthz")
     def healthz(session: Session = Depends(get_session)) -> dict[str, Any]:
@@ -553,6 +568,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
             checks[name] = {"ok": bool(ok), "detail": detail}
 
         check("database", lambda: (session.execute(select(1)).scalar() == 1, "reachable"))
+
+        session.close()
 
         def artifacts():
             folder = Path(settings.artifact_dir)
@@ -658,12 +675,13 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
     @app.get("/jobs")
     def list_jobs(limit: int = 20, session: Session = Depends(get_session)) -> list[dict[str, Any]]:
         """Newest first, so the dashboard can follow whichever job was started last."""
-        rows = session.scalars(select(Job).order_by(Job.created_at.desc()).limit(min(limit, 100)))
+        rows = session.scalars(select(Job).order_by(Job.created_at.desc()).limit(max(1, min(limit, 100))))
         return [{"job_id": j.id, "state": j.state, "total_steps": j.spec.get("total_logical_steps"), "budget_usdc": str(j.budget), "created_at": j.created_at.isoformat()} for j in rows]
 
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
         job = load_job(session, job_id)
+        session.close()
         progress = quality.check_progress(job_id) if isinstance(quality, QuorumQuality) else None
         return {**job_view(job), "check_progress": progress}
 
@@ -687,7 +705,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         return {"job_id": job.id, "state": job.state, "destroyed": job_keys.destroy(session, job.id)}
     @app.get("/jobs/{job_id}/timeline")
     def timeline(job_id: str, after: int = 0, session: Session = Depends(get_session)) -> list[dict[str, Any]]:
-        load_job(session, job_id)
+        require_job(session, job_id)
         return events_after(session, job_id, after)
 
     @app.get("/jobs/{job_id}/model")
@@ -703,33 +721,46 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         digest = entry.get("sha256")
         if not isinstance(digest, str):
             raise HTTPException(status_code=422, detail="the accepted checkpoint lists no trained weights")
+        session.close()
         try:
             path = store.path_for(digest)
-            if path.is_file():
-                data = path.read_bytes()
-            elif blobs is not None and blobs.exists(digest):
-                data = blobs.open(digest).read()
-            else:
+            local = path.is_file()
+            size = path.stat().st_size if local else blobs.size_of(digest) if blobs is not None else None
+            if size is None:
                 raise HTTPException(status_code=404, detail="the model's weights are no longer stored")
+            if shutil.disk_usage(tempfile.gettempdir()).free < 2 * size:
+                raise HTTPException(status_code=503, detail="Not enough temporary space for this model.")
+            output = tempfile.TemporaryFile()
+            try:
+                with closing(path.open("rb") if local else blobs.open(digest)) as source:
+                    if checkpoint.manifest.get("format") == "GPCK/2":  # stored encrypted to the job's key: the customer gets the weights, not the locked file
+                        locked = source.read()  # opening it needs the whole file in memory
+                        actual = hashlib.sha256(locked).hexdigest()
+                        if actual == digest:
+                            weights = io.BytesIO(job_keys.open_model(session, job.id, locked, entry.get("plaintext_sha256")))
+                            session.close()
+                            del locked
+                            write_bundle(job.id, job.spec, checkpoint.manifest, checkpoint.manifest_hash, checkpoint.logical_step, weights, output)
+                    else:
+                        actual = write_bundle(job.id, job.spec, checkpoint.manifest, checkpoint.manifest_hash, checkpoint.logical_step, source, output)
+                if actual != digest:
+                    raise HTTPException(status_code=500, detail="stored weights don't match their hash")
+                name = f"ekido-model-{job.id[:8]}.zip"
+                return ModelResponse(output, {"Content-Disposition": f'attachment; filename="{name}"'})
+            except BaseException:
+                output.close()
+                raise
+        except job_keys.KeyRefused as refused:
+            if refused.code == "NO_KEY":
+                raise HTTPException(status_code=410, detail="this job's data was deleted, so its model can't be opened any more") from None
+            raise HTTPException(status_code=500, detail="the stored model couldn't be opened") from None
         except ArtifactError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        if hashlib.sha256(data).hexdigest() != digest:
-            raise HTTPException(status_code=500, detail="stored weights don't match their hash")
-        if checkpoint.manifest.get("format") == "GPCK/2":  # stored encrypted to the job's key: the customer gets the weights, not the locked file
-            try:
-                data = job_keys.open_model(session, job.id, data, entry.get("plaintext_sha256"))
-            except job_keys.KeyRefused as refused:
-                if refused.code == "NO_KEY":
-                    raise HTTPException(status_code=410, detail="this job's data was deleted, so its model can't be opened any more") from None
-                raise HTTPException(status_code=500, detail="the stored model couldn't be opened") from None
-        body = model_bundle(job.id, job.spec, checkpoint.manifest, checkpoint.manifest_hash, checkpoint.logical_step, data)
-        name = f"ekido-model-{job.id[:8]}.zip"
-        return Response(body, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
     @app.get("/jobs/{job_id}/checkpoints")
     def checkpoints(job_id: str, session: Session = Depends(get_session)) -> list[dict[str, Any]]:
-        load_job(session, job_id)
-        rows = session.scalars(select(Checkpoint).where(Checkpoint.job_id == job_id).order_by(Checkpoint.logical_step))
+        require_job(session, job_id)
+        rows = session.scalars(select(Checkpoint).options(defer(Checkpoint.manifest)).where(Checkpoint.job_id == job_id).order_by(Checkpoint.logical_step))
         return [
             {"checkpoint_id": c.id, "manifest_hash": c.manifest_hash, "parent_hash": c.parent_hash, "logical_step": c.logical_step, "state": c.state, "size_bytes": c.size_bytes, "signer": c.signer}
             for c in rows
@@ -765,7 +796,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
 
     @app.get("/jobs/{job_id}/recoveries")
     def recoveries(job_id: str, session: Session = Depends(get_session)) -> list[dict[str, Any]]:
-        load_job(session, job_id)
+        require_job(session, job_id)
         rows = session.scalars(select(RecoveryEvent).where(RecoveryEvent.job_id == job_id).order_by(RecoveryEvent.attempt))
         return [{"attempt": r.attempt, "kind": r.kind, "cause": r.cause, "injected": r.injected, "lost_steps": r.lost_steps} for r in rows]
 
@@ -776,11 +807,13 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
 
     @app.get("/providers")
     def providers(session: Session = Depends(get_session)) -> list[dict[str, Any]]:
-        rows = session.scalars(select(Provider).order_by(Provider.name))
+        keys = {}
+        for provider_id, key in session.execute(select(ProviderKey.provider_id, ProviderKey.key)):
+            keys.setdefault(provider_id, []).append(key)
+        rows = session.execute(select(Provider, GpuHardware, Wallet.address).join(Wallet, Wallet.id == Provider.wallet_id)
+                               .outerjoin(GpuHardware, GpuHardware.id == Provider.physical_gpu_id).order_by(Provider.name))
         result = []
-        for p in rows:
-            gpu = session.get(GpuHardware, p.physical_gpu_id) if p.physical_gpu_id else None
-            address = session.get(Wallet, p.wallet_id).address
+        for p, gpu, address in rows:
             try:
                 # What the provider should have committed in ProviderRegistry; anyone can compare the two.
                 meta_hash = metadata_hash(provider_metadata(p.name, address, p.price_per_step, p.capacity_mib))
@@ -794,7 +827,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
                     "wallet_address": address,
                     "metadata_hash": meta_hash,
                     "enrolled_key": p.enrolled_key,
-                    "signing_keys": sorted(s.key for s in session.scalars(select(ProviderKey).where(ProviderKey.provider_id == p.id))),
+                    "signing_keys": sorted(keys.get(p.id, ())),
                     "kind": p.kind,
                     "status": p.status,
                     "capacity_mib": p.capacity_mib,
@@ -888,6 +921,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
     def activate(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
         """Runs placement, including real probes, so it can take a while. Calling it twice changes nothing."""
         job = load_job(session, job_id)
+        session.close()
         if job.state == JobState.OPEN.value and not is_fiat(job) and settlement is None and settings.chain_id != 31337 and (settings.rpc_url or settings.escrow_address or "provider_terms" in job.spec):
             raise HTTPException(status_code=409, detail="settlement verification is not configured; cannot start a public-chain job")
         if settlement is not None and job.state == JobState.OPEN.value and not is_fiat(job):
@@ -1024,6 +1058,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
             if wait > 0:
                 raise HTTPException(status_code=429, detail="Too many requests", headers={"Retry-After": str(max(1, round(wait)))})
         job = load_job(session, body.job_id)
+        session.close()
         key = (verifier, job.id, body.kind, body.code)
         with refusal_lock:
             if key in refusals:
@@ -1092,7 +1127,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
 
     @app.get("/jobs/{job_id}/settlement")
     def settlement_status(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
-        load_job(session, job_id)
+        require_job(session, job_id)
         row = session.scalar(select(Settlement).where(Settlement.job_id == job_id))
         if row is None:
             return {"status": "NOT_STARTED"}
@@ -1103,7 +1138,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         """One page, newest first. The last job ID can be used as a stable cursor."""
         query = select(Settlement)
         if before_job_id is not None:
-            cursor = session.scalar(select(Settlement).where(Settlement.job_id == before_job_id))
+            cursor = session.scalar(select(Settlement).options(defer(Settlement.verdict)).where(Settlement.job_id == before_job_id))
             if cursor is None:
                 raise HTTPException(status_code=404, detail="settlement cursor not found")
             query = query.where(or_(Settlement.created_at < cursor.created_at, and_(Settlement.created_at == cursor.created_at, Settlement.job_id < cursor.job_id)))
@@ -1156,9 +1191,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         # Subscribe before catching up, so nothing published in between is missed. Clients de-duplicate by id.
         queue = app.state.bus.subscribe(job_id)
         try:
-            with Session(engine) as session:
-                backlog = events_after(session, job_id, after)
-            for event in backlog:
+            for event in replay(engine, job_id, after):
                 await websocket.send_json(event)
             while True:
                 try:

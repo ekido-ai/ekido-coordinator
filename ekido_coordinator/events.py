@@ -51,7 +51,11 @@ class EventBus:
         return queue
 
     def unsubscribe(self, job_id: str | None, queue: asyncio.Queue) -> None:
-        self._subscribers.get(job_id, set()).discard(queue)
+        queues = self._subscribers.get(job_id)
+        if queues is not None:
+            queues.discard(queue)
+            if not queues:
+                del self._subscribers[job_id]
 
     def publish(self, event: dict) -> None:
         loop = self._loop
@@ -114,8 +118,23 @@ def record_event(session: Session, bus: EventBus | None, event_type: str, job_id
     return event
 
 
+def replay(engine, job_id: str, after: int):
+    """Read a fixed backlog in pages, returning the connection before each send."""
+    with Session(engine) as session:
+        end = session.scalar(select(func.max(DashboardEventRow.seq)).where(DashboardEventRow.job_id == job_id))
+    while end is not None and after < end:
+        with Session(engine) as session:
+            page = session.execute(select(DashboardEventRow.seq, DashboardEventRow.event).where(
+                DashboardEventRow.job_id == job_id, DashboardEventRow.seq > after, DashboardEventRow.seq <= end
+            ).order_by(DashboardEventRow.seq).limit(128)).all()
+        if not page:
+            break
+        for after, event in page:
+            yield event
+
+
 def events_after(session: Session, job_id: str | None, after: int) -> list[dict]:
     rows = session.scalars(
-        select(DashboardEventRow).where(DashboardEventRow.job_id == job_id, DashboardEventRow.seq > after).order_by(DashboardEventRow.seq)
+        select(DashboardEventRow.event).where(DashboardEventRow.job_id == job_id, DashboardEventRow.seq > after).order_by(DashboardEventRow.seq)
     )
-    return [row.event for row in rows]
+    return list(rows)

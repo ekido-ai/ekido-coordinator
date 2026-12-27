@@ -7,9 +7,12 @@ for language models trained from a recipe. The synthetic test workload has no sc
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import zipfile
+
+from fastapi.responses import StreamingResponse
 
 from ekido_core.recipes import recipe
 
@@ -175,7 +178,28 @@ def readme(job_id: str, step: int, manifest_hash: str, kind: str, encrypted: boo
     return "\n".join(lines) + "\n"
 
 
+class ModelResponse(StreamingResponse):
+    """Keep the file open through the last send, including disconnects."""
+
+    def __init__(self, file, headers):
+        self.file = file
+        headers["Content-Length"] = str(file.tell())
+        file.seek(0)
+        super().__init__(iter(lambda: file.read(64 * 1024), b""), media_type="application/zip", headers=headers)
+
+    async def __call__(self, scope, receive, send):
+        with self.file:
+            await super().__call__(scope, receive, send)
+
+
 def bundle(job_id: str, spec: dict, manifest: dict, manifest_hash: str, step: int, trainable: bytes) -> bytes:
+    buffer = io.BytesIO()
+    write_bundle(job_id, spec, manifest, manifest_hash, step, io.BytesIO(trainable), buffer)
+    return buffer.getvalue()
+
+
+def write_bundle(job_id: str, spec: dict, manifest: dict, manifest_hash: str, step: int, source, buffer) -> str:
+    """Writes the zip in small pieces and returns the SHA-256 of the weights it read."""
     template, script, prompt = spec.get("template"), None, None
     if template == "distilbert-lora-agnews/v1":
         kind, script = "news", TRY_SCRIPT
@@ -184,9 +208,12 @@ def bundle(job_id: str, spec: dict, manifest: dict, manifest_hash: str, step: in
         kind, script = ("llm", TRY_LLM_SCRIPT) if prompt else ("llm-no-script", None)
     else:
         kind = "synthetic" if str(template).startswith("synthetic-") else "custom"
-    buffer = io.BytesIO()
+    digest = hashlib.sha256()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("trainable.safetensors", trainable)
+        with archive.open("trainable.safetensors", "w") as weights:
+            while chunk := source.read(64 * 1024):
+                digest.update(chunk)
+                weights.write(chunk)
         archive.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True))
         archive.writestr("workload.json", json.dumps(spec, indent=2, sort_keys=True))
         archive.writestr("README.txt", readme(job_id, step, manifest_hash, kind, manifest.get("format") == "GPCK/2"))
@@ -194,4 +221,4 @@ def bundle(job_id: str, spec: dict, manifest: dict, manifest_hash: str, step: in
             archive.writestr("prompt.json", json.dumps(prompt, indent=2, ensure_ascii=False))
         if script:
             archive.writestr("try_model.py", script)
-    return buffer.getvalue()
+    return digest.hexdigest()

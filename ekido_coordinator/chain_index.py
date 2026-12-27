@@ -62,6 +62,7 @@ class ChainIndexer:
             if start > latest:
                 return 0
             end = min(start + self.step - 1, latest)
+            session.close()
             logs = self.rpc.call("eth_getLogs", [{"address": self.addresses, "fromBlock": hex(start), "toBlock": hex(end)}])
             for item in logs:
                 block, index = int(item["blockNumber"], 16), int(item["logIndex"], 16)
