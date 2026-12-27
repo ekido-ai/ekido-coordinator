@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy import func, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from ekido_core.canonical import document_hash
 from ekido_core.job_states import JobState, check_transition
@@ -152,7 +152,7 @@ def commit_checkpoint(
     if max_job_bytes is not None:
         from .retention import job_live_bytes  # Local import: retention imports the models this module defines.
 
-        existing_rows = list(session.scalars(select(Checkpoint).where(Checkpoint.job_id == job.id)))
+        existing_rows = list(session.scalars(select(Checkpoint).options(defer(Checkpoint.manifest)).where(Checkpoint.job_id == job.id)))
         kept = job_live_bytes(existing_rows)
         if kept + new_bytes > max_job_bytes:
             raise StorageQuotaExceeded(f"this job would keep {kept + new_bytes} bytes of checkpoints, over its {max_job_bytes}-byte limit")

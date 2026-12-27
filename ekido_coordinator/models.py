@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import JSON, BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, LargeBinary, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, Boolean, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -105,6 +105,7 @@ class Benchmark(Timestamped, Base):
 
 class Job(Timestamped, Base):
     __tablename__ = "jobs"
+    __table_args__ = (Index("ix_jobs_state", "state"), Index("ix_jobs_created_at", "created_at"),)
     client_wallet_id: Mapped[str | None] = mapped_column(ForeignKey("wallets.id"))
     onchain_id: Mapped[str] = mapped_column(String(66), unique=True)
     spec: Mapped[dict] = mapped_column(JSON)
@@ -154,6 +155,7 @@ class ProofBatch(Timestamped, Base):
     """A group of proofs whose Merkle root is written to the ProofAnchor contract. PENDING until the write is confirmed."""
 
     __tablename__ = "proof_batches"
+    __table_args__ = (Index("ix_proof_batches_status_created_at", "status", "created_at"),)
     root: Mapped[str] = mapped_column(String(64), unique=True)  # hex, no 0x
     count: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(16), default="PENDING")  # PENDING, ANCHORED or MISMATCH
@@ -224,6 +226,7 @@ class TrainingRun(Timestamped, Base):
 
 class Checkpoint(Timestamped, Base):
     __tablename__ = "checkpoints"
+    __table_args__ = (Index("ix_checkpoints_job_id_logical_step_created_at", "job_id", "logical_step", "created_at"), Index("ix_checkpoints_job_id_parent_hash", "job_id", "parent_hash"),)
     job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id"))
     run_id: Mapped[str | None] = mapped_column(ForeignKey("training_runs.id"))
     manifest_hash: Mapped[str] = mapped_column(String(64), unique=True)
@@ -239,6 +242,7 @@ class Checkpoint(Timestamped, Base):
 
 class RecoveryEvent(Timestamped, Base):
     __tablename__ = "recovery_events"
+    __table_args__ = (Index("ix_recovery_events_job_id_attempt", "job_id", "attempt"),)
     job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id"))
     attempt: Mapped[int] = mapped_column(Integer)
     kind: Mapped[str] = mapped_column(String(32))
@@ -297,6 +301,7 @@ class EscrowRef(Timestamped, Base):
 
 class Settlement(Timestamped, Base):
     __tablename__ = "settlements"
+    __table_args__ = (Index("ix_settlements_status", "status"), Index("ix_settlements_created_at_job_id", "created_at", "job_id"),)
     job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id"), unique=True)
     verdict: Mapped[dict] = mapped_column(JSON)
     submit_tx: Mapped[str | None] = mapped_column(String(66))

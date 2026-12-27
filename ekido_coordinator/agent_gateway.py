@@ -281,10 +281,10 @@ class AgentGateway:
             if not self._is_current(job_id, token):
                 raise StaleFencingToken(token, -1)
             with Session(self.engine) as session:
-                assignment = session.scalar(select(JobAssignment).where(JobAssignment.job_id == job_id, JobAssignment.fencing_token == token))
-                if assignment is None or assignment.provider_id != connection.provider_id:
-                    await self._send(connection, "error", {"error": "NOT_ASSIGNED", "detail": "this job attempt belongs to another provider"})
-                    return
+                owner = session.scalar(select(JobAssignment.provider_id).where(JobAssignment.job_id == job_id, JobAssignment.fencing_token == token))
+            if owner is None or owner != connection.provider_id:
+                await self._send(connection, "error", {"error": "NOT_ASSIGNED", "detail": "this job attempt belongs to another provider"})
+                return
             if kind == "run.started":
                 await loop.run_in_executor(None, copy_context().run, self.orchestrator.on_run_started, job_id, token)
             elif kind == "run.progress":
@@ -312,8 +312,8 @@ class AgentGateway:
 
     def _is_current(self, job_id: str, token: int) -> bool:
         with Session(self.engine) as session:
-            job = session.get(Job, job_id)
-            return job is not None and job.fencing_token == token
+            current = session.scalar(select(Job.fencing_token).where(Job.id == job_id))
+            return current is not None and current == token
 
     def _forward_progress(self, connection: Connection, job_id: str, token: int, payload: dict) -> None:
         if not self._is_current(job_id, token):

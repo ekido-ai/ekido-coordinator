@@ -106,6 +106,37 @@ class OnPostgres(unittest.TestCase):
         with self.assertRaises(job_keys.KeyRefused):
             job_keys.release_to_device(self.session, job_id=job.id, provider_id=other.id, fencing_token=assignment.fencing_token, agent_recipient=device.recipient)
 
+    def test_warnings_inside_stored_events_are_found_by_postgres_itself(self):
+        # These searches look inside a JSON column, which SQLite and Postgres do in different ways.
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import Mock
+
+        from ekido_coordinator.events import EventBus, record_event
+        from ekido_coordinator.models import Provider, Wallet
+        from ekido_coordinator.orchestrator import Orchestrator
+
+        def job_with(state, rule, times, hours_left):
+            job = jobs.create_job(self.session, spec={"template": "synthetic-linear/v1"}, policy={}, budget=Decimal("1"), deadline_seconds=600)
+            job.state, job.deadline = state, datetime.now(timezone.utc) + timedelta(hours=hours_left)
+            for _ in range(times):
+                record_event(self.session, None, "failure.warning", job.id, {"rule": rule, "detail": "x"})
+            self.session.commit()
+            return job.id
+
+        wallet = Wallet(address="0x" + "c" * 40, role="provider")
+        self.session.add(wallet)
+        self.session.flush()
+        self.session.add(Provider(name="A", wallet_id=wallet.id, kind="REAL"))
+        waiting = job_with("OPEN", "NO_PROVIDER", 1, 1)
+        job_with("OPEN", "OTHER", 1, 1)
+        stuck = job_with("VALIDATING", "NO_VERIFIER_QUORUM", 3, -10)
+        job_with("VALIDATING", "NO_VERIFIER_QUORUM", 2, -10)
+        orchestrator = Orchestrator(self.connection, EventBus(), Mock(is_connected=Mock(return_value=True)), None)
+        orchestrator.start_job = Mock(return_value="ASSIGNED")
+        self.assertEqual(orchestrator.retry_waiting(), [waiting])
+        with self.assertLogs("ekido_coordinator.orchestrator", level="ERROR"):
+            self.assertEqual(orchestrator.end_stuck_checks(6), [stuck])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,9 +23,9 @@ from ekido_core.compiler import Decision, ProbeResult, Target, build_adaptation_
 from ekido_core.job_states import JobState
 
 from . import jobs as job_service
-from .events import EventBus, events_after, record_event
-from .models import AdaptationManifest, Checkpoint, GpuHardware, Job, JobAssignment, JobKey, Provider, ProviderReputation, RecoveryEvent, TrainingRun, Wallet
-from .quality_service import EvaluationStopped
+from .events import EventBus, record_event
+from .models import AdaptationManifest, Checkpoint, DashboardEventRow, GpuHardware, Job, JobAssignment, JobKey, Provider, ProviderReputation, RecoveryEvent, TrainingRun, Wallet
+from .quality_service import EvaluationStopped, reports_for
 from .scheduler import Candidate, Requirements, rank
 
 log = logging.getLogger(__name__)
@@ -349,9 +349,11 @@ class Orchestrator:
         activation (funded, or a rupee job the Platform had checked); a job that was created and never activated is left alone."""
         with Session(self.engine) as session:
             providers = session.scalars(select(Provider.id)).all()
-            waiting = [job.id for job in session.scalars(select(Job).where(Job.state == JobState.OPEN.value))
-                       if self._seconds_left(job) > 0
-                       and any(e["type"] == "failure.warning" and e["data"].get("rule") == "NO_PROVIDER" for e in events_after(session, job.id, 0))]
+            warning = select(DashboardEventRow.pk).where(DashboardEventRow.job_id == Job.id,
+                DashboardEventRow.event["type"].as_string() == "failure.warning",
+                DashboardEventRow.event["data"]["rule"].as_string() == "NO_PROVIDER").exists()
+            waiting = [job.id for job in session.execute(select(Job.id, Job.deadline).where(Job.state == JobState.OPEN.value, warning))
+                       if self._seconds_left(job) > 0]
         online = {provider for provider in providers if self.agents.is_connected(provider)}
         self._seen_online = {job_id: seen for job_id, seen in self._seen_online.items() if job_id in waiting}
         placed = []
@@ -564,7 +566,7 @@ class Orchestrator:
             if tip is None or tip.logical_step < job.spec["total_logical_steps"]:
                 # A provider saying it's finished without a final checkpoint proves nothing.
                 session.commit()
-                return self.on_failure(job.id, provider_id=None, cause="NO_FINAL_CHECKPOINT", fencing_token=fencing_token)
+                return self.on_failure(job_id, provider_id=None, cause="NO_FINAL_CHECKPOINT", fencing_token=fencing_token)
             if self.quality is None:
                 return job.state
             session.commit()
@@ -616,8 +618,9 @@ class Orchestrator:
                     job = session.get(Job, job_id)
                     if job.state != JobState.VALIDATING.value or self._seconds_left(job) > 0:
                         continue
-                    failed = sum(1 for e in events_after(session, job_id, 0)
-                                 if e["type"] == "failure.warning" and e["data"].get("rule") == "NO_VERIFIER_QUORUM")
+                    failed = session.scalar(select(func.count()).select_from(DashboardEventRow).where(
+                        DashboardEventRow.job_id == job_id, DashboardEventRow.event["type"].as_string() == "failure.warning",
+                        DashboardEventRow.event["data"]["rule"].as_string() == "NO_VERIFIER_QUORUM"))
                     if failed < MIN_FAILED_ASKINGS:
                         continue
                     overdue = timedelta(seconds=-self._seconds_left(job))
@@ -682,7 +685,7 @@ class Orchestrator:
             if job.state != JobState.VALIDATING.value:
                 return job.state
             if verdict != "PASS":
-                reports = getattr(self.quality, 'decided_reports', {}).get((job_id, checkpoint_hash), [])
+                reports = reports_for(self.quality, session, job_id, [checkpoint_hash]).get(checkpoint_hash, [])
                 quality_reasons = {'BELOW_ABSOLUTE_FLOOR', 'BASE_MODEL_NOT_BEATEN'}
                 recipe_failure = (job.spec.get('template') == 'llm-lora/v1' and bool(reports)
                                   and all(r.get('is_final') is True and r.get('verdict') == 'FAIL'
@@ -752,9 +755,11 @@ class Orchestrator:
                 return checkpoint
             self._step(session, job, "HANDOVER_EVAL", f"Evaluating the checkpoint at step {checkpoint.logical_step} before building on it")
             reference = job_service.latest_accepted_checkpoint(session, job)
+            job_id, digest = job.id, checkpoint.manifest_hash
+            reference_hash = reference.manifest_hash if reference else None
             session.commit()
             try:
-                verdict = self.quality.evaluate(job.id, checkpoint.manifest_hash, reference.manifest_hash if reference else None, is_final=False)
+                verdict = self.quality.evaluate(job_id, digest, reference_hash, is_final=False)
             except Exception as exc:
                 # A missing answer is not a failed evaluation. Try an older checkpoint without rejecting this one.
                 self._emit(session, "failure.warning", job.id, {"rule": "NO_VERIFIER_QUORUM", "detail": str(exc)[:200]})
@@ -776,6 +781,8 @@ class Orchestrator:
 
     def _notify_finished(self, job_id: str) -> None:
         """Settlement can't be allowed to break the job flow, so its failures are only logged here."""
+        self._probation_done.pop(job_id, None)
+        self._reported_stuck.discard(job_id)
         if self.on_job_finished is None:
             return
         try:

@@ -12,7 +12,34 @@ import uuid
 from time import monotonic
 from dataclasses import dataclass, field
 
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
 from ekido_core.signing import verify_document
+from .models import QualityDecision
+
+
+class SavedReports:
+    """Read signed evidence on demand, using the caller's connection during settlement."""
+
+    def __init__(self, engine):
+        self.engine = engine
+
+    def for_job(self, session, job_id, hashes):
+        return dict(session.execute(select(QualityDecision.checkpoint_hash, QualityDecision.reports).where(
+            QualityDecision.job_id == job_id, QualityDecision.checkpoint_hash.in_(hashes))).all())
+
+    def __getitem__(self, key):
+        job_id, digest = key
+        with Session(self.engine) as session:
+            return self.for_job(session, job_id, [digest])[digest]
+
+
+def reports_for(quality, session, job_id, hashes):
+    reports = getattr(quality, "decided_reports", {})
+    if isinstance(reports, SavedReports):
+        return reports.for_job(session, job_id, hashes)
+    return {digest: reports[job_id, digest] for digest in hashes if (job_id, digest) in reports}
 
 
 class QualityTimeout(Exception):
@@ -77,7 +104,7 @@ class QuorumQuality:
         self.stopping = False
         self.tasks: dict[str, EvaluationTask] = {}
         self.last_poll: dict[str, float] = {}  # verifier -> when it last asked for work (monotonic); in memory, empty after a restart
-        self.decided_reports: dict[tuple[str, str], list[dict]] = {}  # (job, checkpoint) -> signed reports.
+        self.decided_reports: SavedReports | dict[tuple[str, str], list[dict]] = {}  # (job, checkpoint) -> signed reports.
         self.lock = threading.Lock()
         self.on_report = None  # Set by the app, to show each verifier's result on the dashboard.
         self.on_decision = None  # Persist signed evidence before making a decision visible.
@@ -248,7 +275,8 @@ class QuorumQuality:
                     task.claimed_at.pop(signer, None)
                     raise
                 task.decision = decision
-                self.decided_reports[(task.job_id, task.checkpoint_hash)] = reports
+                if not isinstance(self.decided_reports, SavedReports):
+                    self.decided_reports[(task.job_id, task.checkpoint_hash)] = reports
                 task.done.set()
             elif task.extended and self._extra_wait(task, monotonic()) <= 0:
                 task.done.set()  # a split vote can make quorum impossible before progress expires

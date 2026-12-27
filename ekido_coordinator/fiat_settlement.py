@@ -175,7 +175,7 @@ class FiatSettlement:
         deadline refund. Returns the jobs it cancelled."""
         now = datetime.now(timezone.utc)
         with Session(self.engine) as session:
-            expired = [job.id for job in session.scalars(select(Job).where(Job.state == JobState.OPEN.value))
+            expired = [job.id for job in session.execute(select(Job.id, Job.deadline).where(Job.state == JobState.OPEN.value))
                        if (job.deadline if job.deadline.tzinfo else job.deadline.replace(tzinfo=timezone.utc)) < now]
         cancelled = []
         for job_id in expired:

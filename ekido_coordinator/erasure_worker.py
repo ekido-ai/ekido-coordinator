@@ -29,7 +29,6 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Protocol
 
-from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -148,7 +147,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.database_url or not token:
         parser.error("set DATABASE_URL (or --database-url) and INTERNAL_TOKEN in the environment")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    worker = ErasureWorker(create_engine(args.database_url, pool_pre_ping=True), HttpPlatformClient(args.platform_url, token))
+    from .main import create_engine_for
+    worker = ErasureWorker(create_engine_for(args.database_url), HttpPlatformClient(args.platform_url, token))
     if args.once:
         print(json.dumps(worker.run_once()))
         return 0
