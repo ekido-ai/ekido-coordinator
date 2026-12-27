@@ -10,7 +10,9 @@ import os
 import re
 import shutil
 import secrets
+import threading
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -40,7 +42,7 @@ from . import jobs as job_service
 from .agent_gateway import AgentGateway
 from .api_guard import ApiGuard
 from .public_view import Redactor, load_identities
-from .rate_limit import RateLimiter
+from .rate_limit import RateLimiter, TokenBuckets, client_key
 from .request_id import RequestApp
 from .trusted_proxies import Networks, parse_proxies, proxy_client
 from .artifacts import ArtifactError, ArtifactStore, S3Blobs, UploadBudget, UploadBudgetExceeded
@@ -96,7 +98,8 @@ class Settings(BaseSettings):
     max_pending_upload_bytes: int = 2 * 1024**3
     verifier_addresses: str = ""  # Comma-separated. Empty means no quality gate, so jobs stop at VALIDATING.
     verifier_quorum: int = 2
-    final_evaluation_timeout_seconds: float = 1800.0  # how long one asking of the final check waits for a quorum
+    final_evaluation_timeout_seconds: float = Field(default=1800.0, gt=0, allow_inf_nan=False)  # initial wait before checking progress
+    final_evaluation_max_seconds: float = Field(default=7200.0, allow_inf_nan=False)
     # A job whose final check cannot succeed (past its deadline, no quorum after several askings) is ended and refunded this many hours
     # after its deadline. 0 (default): never ended automatically, only logged for the operator.
     abandon_stuck_checks_after_hours: float = Field(default=0.0, ge=0)
@@ -161,6 +164,12 @@ class VerifierJobKeyRequest(StrictModel):
 
 class ClaimTaskRequest(StrictModel):
     address: str
+
+
+class VerifierRefusalRequest(StrictModel):
+    job_id: str = Field(min_length=1, max_length=128)
+    kind: Literal["verdict", "evaluation"]
+    code: Literal["NO_CHAIN_CONFIG", "NO_LOCAL_REPORT", "SECOND_VERDICT", "INPUTS_MISMATCH", "INVALID_TASK", "KEY_REFUSED", "OTHER"]
 
 
 class VerifierProgressRequest(StrictModel):
@@ -303,7 +312,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
     blobs = S3Blobs(settings.artifact_s3_bucket, region=settings.artifact_s3_region or None) if settings.artifact_s3_bucket else None
     if quality is None and settings.verifier_addresses:
         quality = QuorumQuality({a.strip() for a in settings.verifier_addresses.split(",") if a.strip()}, settings.verifier_quorum,
-                                final_timeout_seconds=settings.final_evaluation_timeout_seconds)
+                                final_timeout_seconds=settings.final_evaluation_timeout_seconds,
+                                final_evaluation_max_seconds=settings.final_evaluation_max_seconds)
     # Must come after quality is set: the gateway builds its orchestrator immediately.
     job_keys.configure(job_keys.make_wrapper(settings.job_key_wrap, key_id=settings.kms_key_id, region=settings.kms_region, local_identity=settings.local_wrap_identity))
     gateway = AgentGateway(engine, lambda link: Orchestrator(engine, bus, link, quality))
@@ -432,6 +442,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         placer.cancel()
         if evaluator is not None:
             evaluator.cancel()
+        if isinstance(quality, QuorumQuality):
+            quality.stop_final_checks()
         if sweeper is not None:
             sweeper.cancel()
 
@@ -502,12 +514,22 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
 
         return logs_since(session, "escrow+registry", max(from_block, 0), min(max(limit, 1), 10_000))
 
+    refusals = OrderedDict()
+    refusal_lock = threading.Lock()
+    refusal_limit = TokenBuckets(settings.rate_limit_writes_per_minute)
+
     @app.get("/verifiers/status")
-    def verifiers_status(within_seconds: float = 300.0) -> dict[str, Any]:
+    def verifiers_status(within_seconds: float = 300.0, authorization: str | None = Header(default=None)) -> dict[str, Any]:
         """Operator only (not a public path): how many verifiers polled recently. Does not gate /readyz, so a deploy never waits on it."""
         if not isinstance(quality, QuorumQuality):
             return {"quorum": None, "verifiers": 0, "polled_recently": 0, "within_seconds": within_seconds}
-        return quality.poll_status(min(max(within_seconds, 1.0), 86_400.0))
+        status = quality.poll_status(min(max(within_seconds, 1.0), 86_400.0))
+        # Even in open demo mode the refusal history needs the operator token.
+        scheme, _, token = (authorization or "").partition(" ")
+        if settings.api_token and scheme.lower() == "bearer" and secrets.compare_digest(token.encode(), settings.api_token.encode()):
+            with refusal_lock:
+                status["refusals"] = list(refusals.values())
+        return status
 
     @app.get("/readyz")
     def readyz(session: Session = Depends(get_session)) -> JSONResponse:
@@ -948,18 +970,25 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         if not isinstance(quality, QuorumQuality) or address.lower() not in quality.verifiers:
             raise HTTPException(status_code=403, detail="not an allowlisted verifier")
 
-    def require_verifier_session(address: str, authorization: str | None) -> None:
-        verifiers_only(address)
+    def verifier_identity(authorization: str | None) -> str:
         scheme, _, token = (authorization or "").partition(" ")
         owner = gateway.upload_tokens.get(token) if scheme.lower() == "bearer" else None
         if owner is None:
             raise HTTPException(status_code=401, detail="a signed verifier session is required")
-        if owner != f"verifier:{address.lower()}":
+        if not owner.startswith("verifier:"):
+            raise HTTPException(status_code=403, detail="not a verifier session")
+        address = owner.removeprefix("verifier:")
+        verifiers_only(address)
+        return address
+
+    def require_verifier_session(address: str, authorization: str | None) -> None:
+        verifiers_only(address)
+        if verifier_identity(authorization) != address.lower():
             raise HTTPException(status_code=403, detail="session belongs to a different identity")
 
     @app.post("/verifier/session")
     def verifier_session(body: VerifierSessionRequest) -> dict[str, Any]:
-        """A signed, recent message proves the verifier holds its key. The token only allows reading artifacts."""
+        """A signed, recent message proves the verifier holds its key. The token identifies the verifier on task and artifact requests."""
         address = str(body.message.get("address", ""))
         verifiers_only(address)
         issued = body.message.get("ts")
@@ -970,6 +999,27 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         token = secrets.token_urlsafe(32)
         gateway.upload_tokens[token] = f"verifier:{address.lower()}"
         return {"token": token}
+
+    @app.post("/verifier/refusals")
+    def verifier_refusal(body: VerifierRefusalRequest, request: Request, session: Session = Depends(get_session), authorization: str | None = Header(default=None)):
+        verifier = verifier_identity(authorization)
+        # Polling routes are exempt from the write limit. Apply it here for diagnostics.
+        client = client_key(request.scope, proxies)
+        if settings.rate_limit_enabled and client is not None:
+            with refusal_lock:
+                wait = refusal_limit.take(client)
+            if wait > 0:
+                raise HTTPException(status_code=429, detail="Too many requests", headers={"Retry-After": str(max(1, round(wait)))})
+        job = load_job(session, body.job_id)
+        key = (verifier, job.id, body.kind, body.code)
+        with refusal_lock:
+            if key in refusals:
+                return {"ok": True}
+            refusals[key] = {"verifier": verifier, "job_id": job.id, "kind": body.kind, "code": body.code, "at": datetime.now(timezone.utc)}
+            if len(refusals) > 200:
+                refusals.popitem(last=False)
+        logging.getLogger(__name__).warning("verifier %s refused job %s kind=%s code=%s", *key)
+        return {"ok": True}
 
     @app.post("/verifier/tasks/claim")
     def claim_task(body: ClaimTaskRequest, session: Session = Depends(get_session), authorization: str | None = Header(default=None)) -> dict[str, Any] | None:

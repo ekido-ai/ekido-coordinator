@@ -49,6 +49,12 @@ class StuckFinalCheck(Fixture):
         self.assertEqual(len(logs.output), 1)
         self.assertEqual((self.state(), self.finished), ("VALIDATING", []))
 
+    def test_old_timeouts_do_not_end_an_active_asking(self):
+        self.make_stuck()
+        self.orch._evaluating.add(self.job_id)
+        self.assertEqual(self.orch.end_stuck_checks(6), [])
+        self.assertEqual(self.state(), "VALIDATING")
+
     def test_what_is_left_alone(self):
         cases = {"inside the deadline": dict(hours_overdue=-1), "too few askings": dict(askings=2),
                  "not overdue enough": dict(hours_overdue=2), "not being checked": dict(state="RUNNING")}

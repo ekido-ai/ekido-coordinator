@@ -374,7 +374,7 @@ class AgentGateway:
         reason = payload.get("reason")
         connection.job_id = None
         if reason == "FINISHED":
-            await loop.run_in_executor(None, copy_context().run, self.orchestrator.on_run_finished, job_id, token)
+            await loop.run_in_executor(None, copy_context().run, lambda: self.orchestrator.on_run_finished(job_id, token, background=True))
             return
         cause = {"OOM": "OOM", "LEASE_LOST": "HEARTBEAT_LOST", "DIVERGED": "DIVERGED", "BAD_CHECKPOINT": "BAD_CHECKPOINT", "START_FAILED": "START_FAILED"}.get(reason, "PROCESS_EXIT")
         provider, step, injected = connection.provider_id, payload.get("step") or connection.last_step, bool(payload.get("injected"))

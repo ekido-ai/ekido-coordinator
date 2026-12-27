@@ -25,6 +25,7 @@ from ekido_core.job_states import JobState
 from . import jobs as job_service
 from .events import EventBus, events_after, record_event
 from .models import AdaptationManifest, Checkpoint, GpuHardware, Job, JobAssignment, JobKey, Provider, ProviderReputation, RecoveryEvent, TrainingRun, Wallet
+from .quality_service import EvaluationStopped
 from .scheduler import Candidate, Requirements, rank
 
 log = logging.getLogger(__name__)
@@ -547,7 +548,7 @@ class Orchestrator:
                     log.info("could not reach provider %s to stop its run", old.provider_id)
             return self._recover(session, job, record, target_provider, old_exec, None)
 
-    def on_run_finished(self, job_id: str, fencing_token: int) -> str:
+    def on_run_finished(self, job_id: str, fencing_token: int, *, background: bool = False) -> str:
         """Finished training doesn't complete the job. Only the Quality Guard can."""
         with Session(self.engine) as session:
             job = session.get(Job, job_id)
@@ -565,6 +566,9 @@ class Orchestrator:
             if self.quality is None:
                 return job.state
             session.commit()
+        if background:
+            self._start_final_check(job_id)
+            return JobState.VALIDATING.value
         return self.evaluate_final(job_id)
 
     def pending_evaluations(self) -> list[str]:
@@ -576,16 +580,19 @@ class Orchestrator:
         """Asks again about every job waiting for its final check, each in its own thread. One asking blocks until a quorum or the
         timeout, so asking one after another let a job whose check can never finish hold up all the others for the whole timeout, every
         round. evaluate_final leaves a job already being checked alone, so calling this again is safe."""
-        def ask(job_id: str) -> None:
+        return [Orchestrator._start_final_check(self, job_id) for job_id in self.pending_evaluations()]
+
+    def _start_final_check(self, job_id: str) -> threading.Thread:
+        """Keep long waits out of the gateway's shared executor."""
+        def ask() -> None:
             try:
                 self.evaluate_final(job_id)
             except Exception:
-                log.exception("final evaluation retry failed for job %s", job_id)
+                log.exception("final evaluation failed for job %s", job_id)
 
-        threads = [threading.Thread(target=copy_context().run, args=(ask, job_id), daemon=True, name=f"final-check-{job_id[:8]}") for job_id in self.pending_evaluations()]
-        for thread in threads:
-            thread.start()
-        return threads
+        thread = threading.Thread(target=copy_context().run, args=(ask,), daemon=True, name=f"final-check-{job_id[:8]}")
+        thread.start()
+        return thread
 
     def end_stuck_checks(self, after_hours: float) -> list[str]:
         """Looks for jobs whose final check cannot succeed: VALIDATING, past the deadline, and asked at least MIN_FAILED_ASKINGS times
@@ -599,6 +606,9 @@ class Orchestrator:
         with Session(self.engine) as session:
             waiting = list(session.scalars(select(Job.id).where(Job.state == JobState.VALIDATING.value)))
         for job_id in waiting:
+            with self._evaluating_lock:
+                if job_id in self._evaluating:
+                    continue  # let the current asking finish before acting on older timeouts
             try:
                 with Session(self.engine) as session:
                     job = session.get(Job, job_id)
@@ -612,7 +622,7 @@ class Orchestrator:
                     if job_id not in self._reported_stuck:
                         self._reported_stuck.add(job_id)
                         log.error("job %s: final check has no quorum after %d askings and is %.0f hours past its deadline; the money stays held. "
-                                  "See the verifiers' log for why they refuse it (RUNBOOK, stuck final check).", job_id, failed, overdue.total_seconds() / 3600)
+                                  "Check verifier refusal warnings (RUNBOOK, stuck final check).", job_id, failed, overdue.total_seconds() / 3600)
                     if after_hours <= 0 or overdue < timedelta(hours=after_hours):
                         continue
                     self._move(session, job, JobState.FAILED, "the final check could not be completed")  # also records it on the timeline
@@ -646,7 +656,9 @@ class Orchestrator:
                 reference_hash = reference.manifest_hash if reference else None
                 session.commit()
                 try:
-                    verdict = self.quality.evaluate(job.id, tip_hash, reference_hash, is_final=True)
+                    verdict = self.quality.evaluate(job_id, tip_hash, reference_hash, is_final=True)
+                except EvaluationStopped:
+                    return JobState.VALIDATING.value
                 except Exception as exc:
                     # No quorum isn't a pass. The job stays in VALIDATING, and the money stays locked.
                     self._emit(session, "failure.warning", job.id, {"rule": "NO_VERIFIER_QUORUM", "detail": str(exc)[:200]})
