@@ -110,13 +110,15 @@ def keep_set(session: Session, now: datetime) -> set[str]:
     """Every blob digest some job or checkpoint still needs."""
     keep: set[str] = set()
     dataset = Job.spec["dataset"]["sha256"].as_string()
-    for job_id, state, created_at, digest in session.execute(select(Job.id, Job.state, Job.created_at, dataset).where(dataset.is_not(None))).all():
+    for job_id, state, created_at, digest in session.execute(select(Job.id, Job.state, Job.created_at, dataset).where(Job.data_erased_at.is_(None), dataset.is_not(None))).all():
         ended_at = _ended_at(session, job_id, state, created_at)
         if ended_at is None or now - _utc(ended_at) < ENDED_GRACE:
             keep.add(digest)
     job_ids = session.scalars(select(Checkpoint.job_id).distinct()).all()
     for job_id in job_ids:
         job = session.get(Job, job_id)
+        if job is not None and job.data_erased_at is not None:
+            continue
         rows = list(session.scalars(select(Checkpoint).where(Checkpoint.job_id == job_id)))
         ended_at = _ended_at(session, job_id, job.state, job.created_at) if job is not None else None
         settlement = session.scalar(select(Settlement).where(Settlement.job_id == job_id))

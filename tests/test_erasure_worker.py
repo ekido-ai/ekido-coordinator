@@ -1,4 +1,4 @@
-"""A14/C17: the worker that destroys job keys for customers who deleted their data."""
+"""A14/C17: the worker that deletes files and destroys job keys for customers who deleted their data."""
 
 try:  # job keys need a wrapper; see wrapper_setup.py
     import wrapper_setup  # noqa: F401
@@ -6,20 +6,33 @@ except ImportError:  # run as tests.<module> (the Postgres CI step)
     from tests import wrapper_setup  # noqa: F401
 import io
 import json
-import logging
+import os
+import tempfile
 import unittest
 import urllib.error
-from unittest.mock import patch
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
+from unittest.mock import patch
 
 from eth_account import Account
-from sqlalchemy import select
+from fastapi.testclient import TestClient
+from sqlalchemy import inspect, select
 from sqlalchemy.orm import Session
 
 from ekido_coordinator import erasure_worker, jobs
+from ekido_coordinator.artifacts import S3Blobs
 from ekido_coordinator.erasure_worker import ErasureWorker, HttpPlatformClient
 from ekido_coordinator.main import Settings, create_app
 from ekido_coordinator.models import Job, JobKey, Provider, Wallet
+from ekido_coordinator.retention import keep_set
+
+if __package__:
+    from .test_direct_uploads import FakeS3
+    from .test_retention import blobs, digest, row
+else:
+    from test_direct_uploads import FakeS3
+    from test_retention import blobs, digest, row
 
 KEY = "0x" + "a" * 64
 
@@ -41,7 +54,10 @@ class FakePlatform:
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self.app = create_app(Settings(database_url="sqlite://", _env_file=None))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.app = create_app(Settings(database_url="sqlite://", artifact_dir=str(Path(folder.name) / "artifacts"), _env_file=None))
+        self.store = self.app.state.store
         self.engine = self.app.state.engine
         with Session(self.engine) as s:
             wallet = Wallet(address=Account.from_key(KEY).address.lower(), role="provider")
@@ -76,16 +92,140 @@ class Base(unittest.TestCase):
         return {"id": id_ or f"t-{ref}", "kind": kind, "ref": ref, "attempts": 0}
 
 
+class Files(Base):
+    def worker(self, job_id, bucket=None):
+        return ErasureWorker(self.engine, FakePlatform([self.task(job_id)]), self.store, bucket)
+
+    def dataset(self, job_id, sha):
+        with Session(self.engine) as s:
+            s.get(Job, job_id).spec = {"dataset": {"sha256": sha}}
+            s.commit()
+        path = self.store.path_for(sha)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"rows")
+        return path
+
+    def test_existing_sqlite_jobs_gain_a_nullable_erasure_time(self):
+        job_id = self.job()
+        with self.engine.begin() as conn:
+            if "data_erased_at" in {c["name"] for c in inspect(conn).get_columns("jobs")}:
+                conn.exec_driver_sql("ALTER TABLE jobs DROP COLUMN data_erased_at")
+        create_app(Settings(artifact_dir=str(self.store.root), _env_file=None), engine=self.engine)
+        with Session(self.engine) as s:
+            self.assertIsNone(s.get(Job, job_id).data_erased_at)
+
+    def test_all_checkpoints_dataset_and_every_local_quarantine_copy(self):
+        job_id = self.job()
+        sha = digest("data")
+        now = datetime.now(timezone.utc)
+        for day in (now, now - timedelta(days=1)):
+            self.dataset(job_id, sha)
+            self.store.quarantine(sha, day)
+        with Session(self.engine) as s:
+            s.add_all([row(job_id, "first", 1, "REJECTED"), row(job_id, "last", 2, "ACCEPTED")])
+            s.commit()
+        for d in blobs("first") | blobs("last"):
+            path = self.store.path_for(d)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"file")
+        self.assertEqual(self.worker(job_id).run_once()["done"], 1)
+        self.assertFalse(self.store.restore(sha))
+        self.assertEqual(list(self.store.iter_digests()), [])
+        with Session(self.engine) as s:
+            self.assertEqual(keep_set(s, now), set())
+
+    def test_live_dataset_protects_a_checkpoint_file_only(self):
+        job_id, live = self.job(), self.job("RUNNING")
+        shared = self.dataset(live, digest("model-t"))
+        private = self.dataset(job_id, digest("private"))
+        with Session(self.engine) as s:
+            s.add(row(job_id, "model", 1, "ACCEPTED"))
+            s.commit()
+        self.worker(job_id).run_once()
+        self.assertTrue(shared.exists())
+        self.assertFalse(private.exists())
+
+    def test_last_erasure_in_a_separate_pass_removes_shared_data(self):
+        first, last = self.job(), self.job()
+        for job_id in (first, last):
+            path = self.dataset(job_id, digest("rows"))
+        model = self.store.path_for(digest("shared-t"))
+        model.parent.mkdir(parents=True, exist_ok=True)
+        model.write_bytes(b"shared-t")
+        with Session(self.engine) as s:
+            s.add_all([row(j, "shared", 1, "ACCEPTED") for j in (first, last)])
+            erasure_worker.job_keys.destroy(s, first)  # Key-only erasure from an older worker.
+        self.assertEqual(self.worker(first).run_once()["done"], 1)
+        self.assertTrue(path.exists() and model.exists())
+        self.assertEqual(self.worker(last).run_once()["done"], 1)
+        self.assertFalse(path.exists() or model.exists())
+
+    def test_crash_before_ack_retries_without_changing_the_stamp(self):
+        job_id = self.job()
+        path = self.dataset(job_id, digest("rows"))
+        worker = self.worker(job_id)
+        with patch.object(worker.platform, "complete", side_effect=SystemExit), self.assertRaises(SystemExit):
+            worker.run_once()
+        self.assertFalse(path.exists())
+        with Session(self.engine) as s:
+            stamp = s.get(Job, job_id).data_erased_at
+            self.assertIsNotNone(stamp)
+        self.assertEqual(worker.run_once()["done"], 1)
+        with Session(self.engine) as s:
+            self.assertEqual(s.get(Job, job_id).data_erased_at, stamp)
+
+    def test_failed_unlink_is_pending_and_does_not_log_the_path(self):
+        job_id = self.job()
+        path = self.dataset(job_id, digest("rows"))
+        worker = self.worker(job_id)
+        with patch.object(Path, "unlink", side_effect=PermissionError(str(path))), self.assertLogs(erasure_worker.log) as logs:
+            self.assertEqual(worker.run_once()["retry"], 1)
+        self.assertNotIn(path.name, str(logs.output))
+        self.assertEqual(worker.platform.failures, [f"t-{job_id}"])
+        with Session(self.engine) as s:
+            self.assertIsNone(s.get(Job, job_id).data_erased_at)
+        self.assertEqual(worker.run_once()["done"], 1)
+        self.assertFalse(path.exists())
+
+    def test_bucket_failure_after_local_delete_is_retried_without_quarantining(self):
+        job_id = self.job()
+        fake = FakeS3()
+        bucket = S3Blobs("bucket", client=fake)
+        path = self.dataset(job_id, digest("rows"))
+        fake.objects[bucket.key(path.name)] = (b"rows", datetime.now(timezone.utc))
+        worker = self.worker(job_id, bucket)
+        with patch.object(fake, "delete_object", side_effect=PermissionError), self.assertLogs(erasure_worker.log):
+            self.assertEqual(worker.run_once()["retry"], 1)
+        self.assertFalse(path.exists())
+        self.assertEqual(worker.run_once()["done"], 1)
+        self.assertEqual(fake.objects, {})
+
+    def test_erased_model_is_gone_even_if_another_job_keeps_the_weights(self):
+        job_id, other = self.job(), self.job()
+        with Session(self.engine) as s:
+            s.add_all([row(j, "same", 1, "ACCEPTED") for j in (job_id, other)])
+            s.commit()
+        path = self.store.path_for(digest("same-t"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"same-t")
+        self.worker(job_id).run_once()
+        self.assertTrue(path.exists())
+        client = TestClient(self.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))
+        response = client.get(f"/jobs/{job_id}/model")
+        self.assertEqual(response.status_code, 410)
+        self.assertIn("erased", response.json()["detail"])
+
+
 class Passes(Base):
     def test_restart_between_key_destruction_and_acknowledgement(self):
         first, second = self.job(), self.job()
         platform = FakePlatform([self.task(first), self.task(second)])
         with patch.object(platform, "complete", side_effect=SystemExit), self.assertRaises(SystemExit):
-            ErasureWorker(self.engine, platform).run_once()
+            ErasureWorker(self.engine, platform, self.store).run_once()
         stamp = self.key(first).destroyed_at
         self.assertIsNotNone(stamp)
         self.assertIsNone(self.key(second).destroyed_at)
-        self.assertEqual(ErasureWorker(self.engine, platform).run_once()["done"], 2)
+        self.assertEqual(ErasureWorker(self.engine, platform, self.store).run_once()["done"], 2)
         self.assertEqual(self.key(first).destroyed_at, stamp)
         self.assertIsNone(self.key(second).wrapped_identity)
         self.assertEqual(platform.done, [f"t-{first}", f"t-{second}"])
@@ -93,7 +233,7 @@ class Passes(Base):
     def test_an_ended_jobs_key_is_destroyed_and_the_task_is_done(self):
         ids = [self.job(state) for state in ("SETTLED", "FAILED", "CANCELLED", "REFUNDED")]
         platform = FakePlatform([self.task(i) for i in ids])
-        counts = ErasureWorker(self.engine, platform).run_once()
+        counts = ErasureWorker(self.engine, platform, self.store).run_once()
         self.assertEqual(counts, {"done": 4, "retry": 0, "skipped": 0})
         for job_id in ids:
             row = self.key(job_id)
@@ -104,18 +244,18 @@ class Passes(Base):
 
     def test_an_unknown_job_has_nothing_to_destroy_so_its_task_is_done(self):
         platform = FakePlatform([self.task("never-existed")])
-        self.assertEqual(ErasureWorker(self.engine, platform).run_once()["done"], 1)
+        self.assertEqual(ErasureWorker(self.engine, platform, self.store).run_once()["done"], 1)
 
     def test_an_open_job_is_cancelled_and_then_its_key_is_destroyed(self):
         job_id = self.job("OPEN")
         platform = FakePlatform([self.task(job_id)])
-        self.assertEqual(ErasureWorker(self.engine, platform).run_once()["done"], 1)
+        self.assertEqual(ErasureWorker(self.engine, platform, self.store).run_once()["done"], 1)
         self.assertEqual(self.state(job_id), "CANCELLED")
         self.assertIsNone(self.key(job_id).wrapped_identity)
 
     def test_repeating_a_pass_changes_nothing(self):
         job_id = self.job("SETTLED")
-        worker = ErasureWorker(self.engine, FakePlatform([self.task(job_id)]))
+        worker = ErasureWorker(self.engine, FakePlatform([self.task(job_id)]), self.store)
         worker.run_once()
         stamp = self.key(job_id).destroyed_at
         worker.platform = FakePlatform([self.task(job_id)])  # the Platform asks again (it had not heard back)
@@ -130,7 +270,7 @@ class Retries(Base):
                 self.setUp()
                 job_id = self.job(state)
                 platform = FakePlatform([self.task(job_id)])
-                counts = ErasureWorker(self.engine, platform).run_once()
+                counts = ErasureWorker(self.engine, platform, self.store).run_once()
                 self.assertEqual((counts["done"], counts["retry"]), (0, 1))
                 self.assertIsNotNone(self.key(job_id).wrapped_identity)
                 self.assertEqual(platform.failures, [f"t-{job_id}"])
@@ -139,7 +279,7 @@ class Retries(Base):
     def test_the_job_that_ended_later_is_handled_on_the_next_pass(self):
         job_id = self.job("RUNNING")
         platform = FakePlatform([self.task(job_id)])
-        worker = ErasureWorker(self.engine, platform)
+        worker = ErasureWorker(self.engine, platform, self.store)
         self.assertEqual(worker.run_once()["retry"], 1)
         with Session(self.engine) as s:
             s.get(Job, job_id).state = "SETTLED"
@@ -160,7 +300,7 @@ class Retries(Base):
         erasure_worker.job_keys.destroy = flaky
         self.addCleanup(setattr, erasure_worker.job_keys, "destroy", real)
         with self.assertLogs("ekido_coordinator.erasure_worker", level="ERROR"):
-            counts = ErasureWorker(self.engine, platform).run_once()
+            counts = ErasureWorker(self.engine, platform, self.store).run_once()
         self.assertEqual((counts["done"], counts["retry"]), (1, 1))
         self.assertEqual(platform.failures, [f"t-{bad}"])
         self.assertIsNotNone(self.key(bad).wrapped_identity)
@@ -168,7 +308,7 @@ class Retries(Base):
 
     def test_a_task_of_an_unknown_kind_is_left_alone(self):
         platform = FakePlatform([self.task("x", kind="storage_purge")])
-        self.assertEqual(ErasureWorker(self.engine, platform).run_once(), {"done": 0, "retry": 0, "skipped": 1})
+        self.assertEqual(ErasureWorker(self.engine, platform, self.store).run_once(), {"done": 0, "retry": 0, "skipped": 1})
         self.assertEqual((platform.done, platform.failures), ([], []))
 
 
@@ -238,9 +378,24 @@ class Http(unittest.TestCase):
 
 
 class Command(unittest.TestCase):
-    def test_it_refuses_to_start_without_a_database_or_a_token(self):
-        import os
+    def test_storage_must_be_explicit_before_polling(self):
+        with (tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"INTERNAL_TOKEN": "test"}, clear=True),
+              patch.object(HttpPlatformClient, "tasks", return_value=[]) as poll):
+            for setting, value in (("ARTIFACT_DIR", root), ("ARTIFACT_S3_BUCKET", "bucket"), ("ARTIFACT_S3_REGION", "region")):
+                with self.subTest(setting=setting), patch("sys.stderr", new_callable=io.StringIO) as err:
+                    with self.assertRaises(SystemExit):
+                        erasure_worker.main(["--database-url", "sqlite://", "--once"])
+                    self.assertIn(setting, err.getvalue())
+                os.environ[setting] = value
+            poll.assert_not_called()
+            with patch.object(erasure_worker, "S3Blobs") as bucket, patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(erasure_worker.main(["--database-url", "sqlite://", "--once"]), 0)
+                bucket.assert_called_once_with("bucket", region="region")
+                os.environ["ARTIFACT_S3_BUCKET"] = ""
+                self.assertEqual(erasure_worker.main(["--database-url", "sqlite://", "--once"]), 0)
+                self.assertEqual(bucket.call_count, 1)
 
+    def test_it_refuses_to_start_without_a_database_or_a_token(self):
         old = os.environ.pop("INTERNAL_TOKEN", None)
         try:
             with self.assertRaises(SystemExit):

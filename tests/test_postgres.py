@@ -62,6 +62,33 @@ class OnPostgres(unittest.TestCase):
         self.assertEqual(fresh.spec["nested"], {"a": [1, 2]})
         self.assertEqual(fresh.budget, Decimal("5.123456"))
 
+    def test_erased_job_no_longer_keeps_its_dataset(self):
+        import tempfile
+        from datetime import datetime, timezone
+        from pathlib import Path
+        from unittest.mock import Mock
+
+        from ekido_coordinator.artifacts import ArtifactStore
+        from ekido_coordinator.erasure_worker import ErasureWorker
+        from ekido_coordinator.retention import keep_set
+
+        digest = "e" * 64
+        job = jobs.create_job(self.session, spec={"dataset": {"sha256": digest}}, policy={}, budget=Decimal("1"), deadline_seconds=600)
+        job_id = job.id
+        self.session.commit()
+        platform = Mock()
+        platform.tasks.return_value = [{"kind": "job_data", "id": "task", "ref": job_id}]
+        with tempfile.TemporaryDirectory() as root:
+            store = ArtifactStore(Path(root) / "artifacts")
+            path = store.path_for(digest)
+            path.parent.mkdir()
+            path.write_bytes(b"rows")
+            worker = ErasureWorker(self.connection, platform, store)
+            self.assertEqual(worker.run_once()["done"], 1)
+            self.assertFalse(path.exists())
+        self.assertIsNotNone(self.session.get(Job, job_id).data_erased_at)
+        self.assertNotIn(digest, keep_set(self.session, datetime.now(timezone.utc)))
+
     def test_long_status_values_fit(self):
         # AWAITING_SIGNATURES (19 characters) stopped the live data copy on 16 Nov: it was a String(16) column.
         job = jobs.create_job(self.session, spec={"template": "synthetic-linear/v1"}, policy={}, budget=Decimal("1"), deadline_seconds=600)
