@@ -48,6 +48,7 @@ class EvaluationTask:
     reports: list[dict] = field(default_factory=list)
     claimed_by: set[str] = field(default_factory=set)
     claimed_at: dict[str, float] = field(default_factory=dict)
+    progress: dict[str, tuple[int, int]] = field(default_factory=dict)  # verifier -> (done, total), kept in memory only
     decision: str | None = None
     done: threading.Event = field(default_factory=threading.Event)
 
@@ -128,6 +129,39 @@ class QuorumQuality:
                     continue
                 return True
         return False
+
+    def record_progress(self, task_id: str, verifier: str, done: int, total: int) -> bool:
+        """Record progress in memory for a verifier that has claimed this task and not yet reported on it."""
+        verifier = verifier.lower()
+        with self.lock:
+            task = self.tasks.get(task_id)
+            if task is None or task.done.is_set() or verifier not in task.claimed_by:
+                return False
+            if any(str(report.get("signer", "")).lower() == verifier for report in task.reports):
+                return False
+            previous = task.progress.get(verifier)
+            if previous is not None and previous[1] == total and done < previous[0]:
+                return True
+            task.progress[verifier] = (done, total)
+            return True
+
+    def check_progress(self, job_id: str) -> dict[str, int] | None:
+        """Slowest verifier progress for the job's current final check among claimed verifiers that have not reported."""
+        with self.lock:
+            for task in reversed(list(self.tasks.values())):
+                if not task.is_final or task.job_id != job_id or task.done.is_set():
+                    continue
+                reported = {str(report.get("signer", "")).lower() for report in task.reports}
+                pending = [
+                    task.progress[verifier]
+                    for verifier in task.claimed_by
+                    if verifier not in reported and verifier in task.progress
+                ]
+                if not pending:
+                    return None
+                done, total = min(pending, key=lambda pair: (pair[0] / pair[1], pair[0] - pair[1]))
+                return {"done": done, "total": total}
+        return None
 
     def submit(self, task_id: str, report: dict) -> str | None:
         """Returns the decision if this report completed the quorum."""
