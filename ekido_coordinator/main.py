@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from sqlalchemy import and_, create_engine, func, or_, select
+from sqlalchemy import and_, create_engine, func, or_, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
@@ -323,8 +323,14 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
     gateway.upload_budget = upload_budget
     if isinstance(quality, QuorumQuality):
         with Session(engine) as session:
-            for row in session.scalars(select(QualityDecision)):
+            for row in session.scalars(select(QualityDecision)).all():
                 quality.decided_reports[(row.job_id, row.checkpoint_hash)] = row.reports
+                # The service can stop after a passed early check was saved and before its checkpoint was marked. The final check would
+                # then compare with an older checkpoint, and the verifiers would refuse the payout for ever.
+                if row.reports and all(r.get("verdict") == "PASS" and r.get("is_final") is False for r in row.reports):
+                    session.execute(update(Checkpoint).where(Checkpoint.job_id == row.job_id, Checkpoint.manifest_hash == row.checkpoint_hash,
+                                                             Checkpoint.state.in_(("COMMITTED", "VERIFIED"))).values(state="ACCEPTED"))
+            session.commit()
 
         def save_decision(job_id: str, checkpoint_hash: str, reports: list[dict]) -> None:
             with Session(engine) as session:
