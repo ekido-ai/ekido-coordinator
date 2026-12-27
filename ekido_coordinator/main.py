@@ -41,6 +41,7 @@ from .agent_gateway import AgentGateway
 from .api_guard import ApiGuard
 from .public_view import Redactor, load_identities
 from .rate_limit import RateLimiter
+from .trusted_proxies import Networks, parse_proxies, proxy_client
 from .artifacts import ArtifactError, ArtifactStore, S3Blobs, UploadBudget, UploadBudgetExceeded
 from .model_bundle import bundle as model_bundle
 from .events import EventBus, events_after, record_event
@@ -54,6 +55,8 @@ FAULT_KINDS = ("KILL_CONTAINER", "KILL_AGENT", "HEARTBEAT_LOSS", "OOM", "DISCONN
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    trusted_proxies: str = ""
     database_url: str = "sqlite://"
     demo_mode: bool = False
     api_token: str = ""  # Lets another machine use the operator API. Empty means only this machine can.
@@ -213,14 +216,13 @@ READY_MAX_BACKLOG = 20  # New providers one address may create while this proces
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
 
-def caller_ip(request: Request) -> str:
-    """The caller's address. Behind our own Caddy every request arrives from loopback, so only then
-    is the proxy's X-Forwarded-For trusted; anyone else could forge it."""
+def caller_ip(request: Request, proxies: Networks = ()) -> str:
+    """The address used for provider join limits."""
     host = request.client.host if request.client else "unknown"
     forwarded = request.headers.get("x-forwarded-for")
     if host in LOOPBACK and forwarded:
         return forwarded.split(",")[0].strip()[:64] or host
-    return host
+    return proxy_client(host, request.headers.raw, proxies) if proxies else host
 
 
 def name_problem(name: str) -> str | None:
@@ -287,6 +289,7 @@ def create_engine_for(database_url: str) -> Engine:
 
 def create_app(settings: Settings | None = None, engine: Engine | None = None, quality: QualityLink | None = None) -> FastAPI:
     settings = settings or Settings()
+    proxies = parse_proxies(settings.trusted_proxies)
     if engine is None:
         engine = create_engine_for(settings.database_url)
     # SQLite (tests, the old server): create any missing tables. Postgres: the schema belongs to the Alembic migrations
@@ -436,7 +439,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
     redactor = Redactor(lambda: load_identities(engine), secret=settings.api_token) if settings.public_read else None
     app.add_middleware(ApiGuard, token=settings.api_token, allowed_origins=settings.cors_origins, open_api=settings.open_api, public_read=settings.public_read, redactor=redactor)
     # Refused before any other work is done...
-    app.add_middleware(RateLimiter, reads_per_minute=settings.rate_limit_reads_per_minute, writes_per_minute=settings.rate_limit_writes_per_minute, enabled=settings.rate_limit_enabled)
+    app.add_middleware(RateLimiter, reads_per_minute=settings.rate_limit_reads_per_minute, writes_per_minute=settings.rate_limit_writes_per_minute,
+                       enabled=settings.rate_limit_enabled, proxies=proxies)
     # ...but inside CORS, so a browser can read a 429 and its Retry-After instead of seeing a network error,
     # and CORS preflights never spend a client's read budget.
     app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["*"], allow_headers=["*"], expose_headers=["Retry-After"])
@@ -792,7 +796,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
 
         The provider is untrusted, like every provider: its work only earns once verifiers accept it.
         """
-        client = caller_ip(request)
+        client = caller_ip(request, proxies)
         now = time.monotonic()
         if len(join_times) > 10_000:  # Bounded memory: forget callers quiet for a minute.
             for ip in [ip for ip, ts in join_times.items() if not ts or now - ts[-1] >= 60]:
