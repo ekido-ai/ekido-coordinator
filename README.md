@@ -5,6 +5,8 @@ checkpoints, verifier decisions and settlement in a Python FastAPI service.
 
 The service listens on 127.0.0.1:8003 and its tables live in the `coordinator` schema.
 
+Each HTTP response returns `X-Request-Id`. Look for it in the JSON request log and on calls to the Platform.
+
 Part of [Ekido](https://github.com/ekido-ai): your own small AI model, trained on spare devices and paid for only when it works. The API contract and the evidence behind every number live in [ekido-core](https://github.com/ekido-ai/ekido-core).
 
 ## How it fits

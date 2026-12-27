@@ -37,6 +37,7 @@ from ekido_core.job_states import JobState
 
 from . import job_keys, jobs
 from .models import Job
+from .request_id import forward_request_id
 
 log = logging.getLogger(__name__)
 
@@ -70,6 +71,7 @@ class HttpPlatformClient:
 
     def _call(self, method: str, path: str) -> Any:
         request = urllib.request.Request(self._base + path, method=method, headers={"X-Internal-Token": self._token}, data=b"" if method == "POST" else None)
+        forward_request_id(request)
         try:
             with self._open(request, self._timeout) as response:
                 return json.loads(response.read(2_000_000) or b"null")

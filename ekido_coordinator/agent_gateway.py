@@ -13,6 +13,7 @@ import hashlib
 import logging
 import secrets
 import time
+from contextvars import copy_context
 from dataclasses import dataclass, field
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -233,7 +234,7 @@ class AgentGateway:
         job_id, token, step, provider = connection.job_id, connection.fencing_token, connection.last_step, connection.provider_id
         connection.job_id = None
         asyncio.get_running_loop().run_in_executor(
-            None, lambda: self.orchestrator.on_failure(job_id, provider_id=provider, cause=cause, last_step=step, fencing_token=token)
+            None, copy_context().run, lambda: self.orchestrator.on_failure(job_id, provider_id=provider, cause=cause, last_step=step, fencing_token=token)
         )
 
     async def monitor(self) -> None:
@@ -285,7 +286,7 @@ class AgentGateway:
                     await self._send(connection, "error", {"error": "NOT_ASSIGNED", "detail": "this job attempt belongs to another provider"})
                     return
             if kind == "run.started":
-                await loop.run_in_executor(None, self.orchestrator.on_run_started, job_id, token)
+                await loop.run_in_executor(None, copy_context().run, self.orchestrator.on_run_started, job_id, token)
             elif kind == "run.progress":
                 self._forward_progress(connection, job_id, token, payload)
             elif kind == "run.warning":
@@ -349,7 +350,7 @@ class AgentGateway:
                 return job_keys.release_to_device(session, job_id=job_id, provider_id=provider_id, fencing_token=token, agent_recipient=recipient if isinstance(recipient, str) else "")
 
         try:
-            sealed = await loop.run_in_executor(None, release)
+            sealed = await loop.run_in_executor(None, copy_context().run, release)
         except job_keys.KeyRefused as refusal:
             await self._send(connection, "error", {"error": "KEY_REFUSED", "reason": refusal.code}, job_id=job_id, fencing_token=token)
             return
@@ -364,19 +365,19 @@ class AgentGateway:
             await self._send(connection, "error", {"error": "BAD_MANIFEST_SIGNATURE"})
             return
         signed = dict(manifest, signature=signature)
-        checkpoint = await loop.run_in_executor(None, lambda: self.orchestrator.on_checkpoint(job_id, signed, fencing_token=token, signer=connection.worker_key))
+        checkpoint = await loop.run_in_executor(None, copy_context().run, lambda: self.orchestrator.on_checkpoint(job_id, signed, fencing_token=token, signer=connection.worker_key))
         if self.upload_budget is not None:
             self.upload_budget.release(connection.provider_id)
-        await loop.run_in_executor(None, self.orchestrator.check_probation, job_id, checkpoint, token)
+        await loop.run_in_executor(None, copy_context().run, self.orchestrator.check_probation, job_id, checkpoint, token)
 
     async def _on_exit(self, connection: Connection, loop, job_id: str, token: int, payload: dict) -> None:
         reason = payload.get("reason")
         connection.job_id = None
         if reason == "FINISHED":
-            await loop.run_in_executor(None, self.orchestrator.on_run_finished, job_id, token)
+            await loop.run_in_executor(None, copy_context().run, self.orchestrator.on_run_finished, job_id, token)
             return
         cause = {"OOM": "OOM", "LEASE_LOST": "HEARTBEAT_LOST", "DIVERGED": "DIVERGED", "BAD_CHECKPOINT": "BAD_CHECKPOINT", "START_FAILED": "START_FAILED"}.get(reason, "PROCESS_EXIT")
         provider, step, injected = connection.provider_id, payload.get("step") or connection.last_step, bool(payload.get("injected"))
         await loop.run_in_executor(
-            None, lambda: self.orchestrator.on_failure(job_id, provider_id=provider, cause=cause, injected=injected, last_step=step, fencing_token=token)
+            None, copy_context().run, lambda: self.orchestrator.on_failure(job_id, provider_id=provider, cause=cause, injected=injected, last_step=step, fencing_token=token)
         )
