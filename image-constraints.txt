@@ -71,7 +71,7 @@ s3transfer==0.14.0
 six==1.17.0
 alembic==1.20.1
 Mako==1.4.3
-psycopg==3.3.6
+psycopg==3.3.10
 psycopg-binary==3.3.6
 fpdf2==2.9.0
 fonttools==4.69.1
