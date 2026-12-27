@@ -83,6 +83,7 @@ class Orchestrator:
         # (provider, workload key) -> what real probes found. In memory: a restart simply measures again.
         self._qualified: dict[tuple[str, str, float | None], Decision] = {}
         self._probation_done: dict[str, int] = {}  # job -> fencing token already checked.
+        self._probations: dict[str, threading.Thread] = {}  # job -> its latest early check, which may still be running
         self.on_job_finished = None  # Set by the settlement service. Called with a job ID.
         # A13: when on, a run's config carries the job's public age key, so the runtime writes encrypted (GPCK/2) checkpoints. Off by default:
         # the verifier must be able to read them first, or every job would fail verification and be refunded.
@@ -453,6 +454,7 @@ class Orchestrator:
             self._probation_done[job_id] = fencing_token
             reference_hash = reference.manifest_hash if reference else None
         thread = threading.Thread(target=copy_context().run, args=(self._run_probation, job_id, checkpoint.manifest_hash, reference_hash, fencing_token), daemon=True, name="probation")
+        self._probations[job_id] = thread
         thread.start()
         return thread
 
@@ -642,6 +644,12 @@ class Orchestrator:
                 return JobState.VALIDATING.value
             self._evaluating.add(job_id)
         try:
+            # A fast replacement can finish training while its early check still runs. If that check then passes, its checkpoint is the
+            # one the final check must compare with: verifiers refuse to sign the payout for any other, on every retry, and the money
+            # would stay held. The early check has its own timeout, so this wait ends.
+            early = self._probations.pop(job_id, None)
+            if early is not None and early is not threading.current_thread():
+                early.join()
             with Session(self.engine) as session:
                 job = session.get(Job, job_id)
                 if job.state != JobState.VALIDATING.value or self.quality is None:
