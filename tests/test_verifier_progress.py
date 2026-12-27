@@ -55,6 +55,55 @@ class VerifierProgressTest(unittest.TestCase):
         self.assertEqual(res.status_code, 200, res.text)
         return res.json()
 
+    def test_refusals_require_a_session_and_only_accept_known_codes_and_jobs(self):
+        url = "/verifier/refusals"
+        body = {"job_id": self.job_id, "kind": "evaluation", "code": "KEY_REFUSED"}
+        self.assertEqual(self.client.post(url, json=body).status_code, 401)
+        self.app.state.gateway.upload_tokens["provider"] = "provider"
+        self.assertEqual(self.client.post(url, json=body, headers={"Authorization": "Bearer provider"}).status_code, 403)
+        headers = self.login()
+        for change in ({"kind": "other"}, {"code": "a path"}, {"detail": "customer data"}, {"address": ADDRESSES[1]}):
+            self.assertEqual(self.client.post(url, json={**body, **change}, headers=headers).status_code, 422)
+        self.assertEqual(self.client.post(url, json={**body, "job_id": "missing"}, headers=headers).status_code, 404)
+        with self.assertLogs("ekido_coordinator.main", level="WARNING") as logs:
+            for signer in (headers, headers, self.login(1)):
+                self.assertEqual(self.client.post(url, json=body, headers=signer).status_code, 200)
+        self.assertEqual(len(logs.output), 2)
+        self.assertEqual(self.task.reports, [])
+        self.assertFalse(self.task.done.is_set())
+        self.assertNotIn("KEY_REFUSED", str(self.get_job()))
+
+    def test_refusals_use_the_write_limit(self):
+        app = create_app(Settings(database_url="sqlite://", verifier_addresses=",".join(ADDRESSES), rate_limit_writes_per_minute=1, _env_file=None))
+        app.state.gateway.upload_tokens["session"] = "verifier:" + ADDRESSES[0].lower()
+        client = TestClient(app, client=("192.168.1.3", 50000))
+        body = {"job_id": "missing", "kind": "evaluation", "code": "INVALID_TASK"}
+        for expected in (404, 429):
+            response = client.post("/verifier/refusals", headers={"Authorization": "Bearer session"}, json=body)
+            self.assertEqual(response.status_code, expected)
+
+    def test_only_operator_token_shows_last_200_distinct_refusals(self):
+        app = create_app(Settings(database_url="sqlite://", verifier_addresses=",".join(ADDRESSES), api_token="operator",
+                                  open_api=True, _env_file=None))
+        client = TestClient(app, client=("127.0.0.1", 50000))
+        app.state.gateway.upload_tokens["session"] = "verifier:" + ADDRESSES[0].lower()
+        with Session(app.state.engine) as s:
+            ids = [jobs.create_job(s, spec={}, policy={}, budget=Decimal("5"), deadline_seconds=600).id for _ in range(15)]
+            s.commit()
+        with self.assertLogs("ekido_coordinator.main", level="WARNING"):
+            for job_id in ids:
+                for kind in ("verdict", "evaluation"):
+                    for code in ("NO_CHAIN_CONFIG", "NO_LOCAL_REPORT", "SECOND_VERDICT", "INPUTS_MISMATCH", "INVALID_TASK", "KEY_REFUSED", "OTHER"):
+                        response = client.post("/verifier/refusals", headers={"Authorization": "Bearer session"},
+                                               json={"job_id": job_id, "kind": kind, "code": code})
+                        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("refusals", client.get("/verifiers/status").json())
+        records = client.get("/verifiers/status", headers={"Authorization": "Bearer operator"}).json()["refusals"]
+        self.assertEqual(len(records), 200)
+        self.assertEqual(records[0]["code"], "INPUTS_MISMATCH")
+        self.assertEqual(records[-1]["job_id"], ids[-1])
+        self.assertEqual(records[-1]["verifier"], ADDRESSES[0].lower())
+
     def test_normal_progress_is_in_memory_and_never_exposes_verifier_or_score(self):
         self.task.claimed_by.add(ADDRESSES[0].lower())
         with Session(self.app.state.engine) as s:

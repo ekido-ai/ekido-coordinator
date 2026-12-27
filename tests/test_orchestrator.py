@@ -572,6 +572,67 @@ class QualityGuard(Fixture):
         self.assertEqual(self.quality.calls[-1][2], True)
         self.assertEqual(self.events("checkpoint.accepted")[-1]["data"]["step"], 300)
 
+    def test_background_shutdown_leaves_a_retry_without_a_failed_asking(self):
+        from ekido_coordinator.quality_service import QuorumQuality
+
+        self.started_job()
+        self.checkpoint(300, self.A)
+        quality = self.orch.quality = QuorumQuality({"verifier"}, 1)
+        quality.stop_final_checks()
+        threads = []
+        launch = self.orch._start_final_check
+        with mock.patch.object(self.orch, "_start_final_check", side_effect=lambda job_id: threads.append(launch(job_id))):
+            self.assertEqual(self.orch.on_run_finished(self.job_id, 1, background=True), "VALIDATING")
+            threads[0].join(2)
+            self.assertFalse(threads[0].is_alive())
+        self.assertEqual(self.orch.pending_evaluations(), [self.job_id])
+        self.assertFalse([e for e in self.events("failure.warning") if e["data"]["rule"] == "NO_VERIFIER_QUORUM"])
+
+    def test_late_final_report_only_counts_when_resent_on_retry(self):
+        from eth_account import Account
+        from ekido_core.signing import sign_document
+        from ekido_coordinator.quality_service import EvaluationTask, QuorumQuality
+
+        self.started_job()
+        self.checkpoint(300, self.A)
+        key = "0x" + "1" * 64
+        signer = Account.from_key(key).address
+        quality = self.orch.quality = QuorumQuality({signer}, 1, final_timeout_seconds=1800)
+        clock = mock.Mock(return_value=0)
+        claims = []
+        saved = {}
+
+        def asking(*args):
+            task = EvaluationTask(*args)
+
+            def wait(seconds):
+                claims.append(quality.claim(signer))
+                if len(claims) == 1:
+                    clock.return_value += seconds
+                    return False  # the CPU check is still running
+                quality.submit(task.task_id, saved)
+                return task.done.is_set()
+
+            task.done.wait = wait
+            return task
+
+        with mock.patch("ekido_coordinator.quality_service.EvaluationTask", asking), mock.patch("ekido_coordinator.quality_service.monotonic", clock):
+            self.assertEqual(self.orch.on_run_finished(self.job_id, 1), "VALIDATING")
+            self.assertEqual(len([e for e in self.events("failure.warning") if e["data"]["rule"] == "NO_VERIFIER_QUORUM"]), 1)
+            self.assertEqual(clock.return_value, 1800)
+            clock.return_value = 2820
+            first = claims[0]
+            saved.update(job_id=self.job_id, checkpoint_hash=first["checkpoint_hash"], reference_checkpoint_hash=first["reference_hash"],
+                         is_final=True, signer=signer, verdict="PASS")
+            _, saved["signature"] = sign_document(saved, key)
+            self.assertIsNone(quality.submit(first["task_id"], saved))
+            self.assertFalse(quality.decided_reports)
+            for thread in self.orch.retry_final_checks():
+                thread.join(2)
+            self.assertNotEqual(first["task_id"], claims[1]["task_id"])
+            self.assertEqual(quality.decided_reports[self.job_id, first["checkpoint_hash"]], [saved])
+            self.assertEqual(self.state(), "COMPLETED")
+
     def test_a_final_check_with_no_quorum_is_asked_again(self):
         self.started_job()
         self.checkpoint(300, self.A)

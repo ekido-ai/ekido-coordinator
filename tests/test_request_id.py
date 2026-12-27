@@ -100,7 +100,7 @@ class RequestIds(unittest.TestCase):
         gateway = self.app.state.gateway
         seen = []
 
-        def finished(job_id, token):
+        def finished(job_id, token, *, background):
             seen.append(request_id.get())
 
         @self.app.websocket("/socket")

@@ -19,7 +19,12 @@ class QualityTimeout(Exception):
     pass
 
 
+class EvaluationStopped(Exception):
+    """Shutdown interrupts an asking without counting it as a failure."""
+
+
 EVALUATION_CLAIM_LEASE_SECONDS = 180
+PROGRESS_WINDOW = 600
 
 
 def quorum_decision(reports: list[dict], checkpoint_hash: str, quorum: int, allowed: set[str]) -> str | None:
@@ -49,6 +54,9 @@ class EvaluationTask:
     claimed_by: set[str] = field(default_factory=set)
     claimed_at: dict[str, float] = field(default_factory=dict)
     progress: dict[str, tuple[int, int]] = field(default_factory=dict)  # verifier -> (done, total), kept in memory only
+    advanced: dict[str, tuple[int, float]] = field(default_factory=dict)  # highest done and when it increased
+    deadline: float | None = None
+    extended: bool = False
     decision: str | None = None
     done: threading.Event = field(default_factory=threading.Event)
 
@@ -56,7 +64,7 @@ class EvaluationTask:
 class QuorumQuality:
     """Implements QualityLink. evaluate() blocks a worker thread until the verifiers decide."""
 
-    def __init__(self, verifiers: set[str], quorum: int, timeout_seconds: float = 300.0, final_timeout_seconds: float | None = None):
+    def __init__(self, verifiers: set[str], quorum: int, timeout_seconds: float = 300.0, final_timeout_seconds: float | None = None, final_evaluation_max_seconds: float = 7200):
         if quorum < 1 or quorum > len(verifiers):
             raise ValueError("quorum must be between 1 and the number of verifiers")
         self.verifiers = {v.lower() for v in verifiers}
@@ -65,6 +73,8 @@ class QuorumQuality:
         # The final check scores a whole test set, on a CPU if the verifiers have no GPU, so it can be given longer than
         # the checks that recovery waits on.
         self.final_timeout = final_timeout_seconds or timeout_seconds
+        self.final_max = max(self.final_timeout, final_evaluation_max_seconds)
+        self.stopping = False
         self.tasks: dict[str, EvaluationTask] = {}
         self.last_poll: dict[str, float] = {}  # verifier -> when it last asked for work (monotonic); in memory, empty after a restart
         self.decided_reports: dict[tuple[str, str], list[dict]] = {}  # (job, checkpoint) -> signed reports.
@@ -74,17 +84,54 @@ class QuorumQuality:
 
     def evaluate(self, job_id: str, checkpoint_hash: str, reference_hash: str | None, *, is_final: bool) -> str:
         task = EvaluationTask(uuid.uuid4().hex, job_id, checkpoint_hash, reference_hash, is_final)
+        timeout = self.final_timeout if is_final else self.timeout
         with self.lock:
+            if is_final:
+                if self.stopping:
+                    raise EvaluationStopped()
+                start = monotonic()
+                task.deadline = start + self.final_max
             self.tasks[task.task_id] = task
         try:
-            timeout = self.final_timeout if is_final else self.timeout
-            if not task.done.wait(timeout):
-                # Never treat missing verifiers as a pass. Payment depends on this answer.
-                raise QualityTimeout(f"no quorum for {checkpoint_hash} within {timeout:.0f}s")
-            return task.decision or "FAIL"
+            if not is_final:
+                if not task.done.wait(timeout):
+                    raise QualityTimeout(f"no quorum for {checkpoint_hash} within {timeout:.0f}s")
+                return task.decision or "FAIL"
+            wait = timeout
+            while True:
+                task.done.wait(wait)
+                with self.lock:
+                    if task.decision is not None:
+                        return task.decision
+                    if self.stopping:
+                        raise EvaluationStopped()
+                    now = monotonic()
+                    wait = self._extra_wait(task, now) if not task.done.is_set() else 0
+                    if wait <= 0:
+                        task.done.set()  # close submissions before releasing the lock
+                        raise QualityTimeout(f"no quorum for {checkpoint_hash} within {max(timeout, now - start):.0f}s")
+                    task.extended = True
         finally:
             with self.lock:
                 self.tasks.pop(task.task_id, None)
+
+    def _extra_wait(self, task: EvaluationTask, now: float) -> float:
+        """Only live, distinct signers can still add to the larger side of a split vote."""
+        reported = {r["signer"].lower() for r in task.reports}
+        pending = task.claimed_by - reported
+        expires = [at + PROGRESS_WINDOW for signer, (_, at) in task.advanced.items()
+                   if signer in pending and at + PROGRESS_WINDOW > now]
+        needed = self.quorum - max(len(side) for side in _votes(task, self.verifiers).values())
+        if len(expires) < needed:
+            return 0
+        return min(task.deadline, sorted(expires, reverse=True)[needed - 1]) - now
+
+    def stop_final_checks(self) -> None:
+        with self.lock:
+            self.stopping = True
+            for task in self.tasks.values():
+                if task.is_final:
+                    task.done.set()
 
     def claim(self, verifier: str) -> dict | None:
         """The next task this verifier hasn't taken yet. One verifier can't report twice."""
@@ -96,6 +143,8 @@ class QuorumQuality:
             for task in self.tasks.values():
                 now = monotonic()
                 claimed_at = task.claimed_at.get(verifier)
+                if claimed_at is not None and verifier in task.advanced and now - task.advanced[verifier][1] < PROGRESS_WINDOW:
+                    continue
                 already_reported = any(str(report.get("signer", "")).lower() == verifier for report in task.reports)
                 if not task.done.is_set() and not already_reported and (claimed_at is None or now - claimed_at >= EVALUATION_CLAIM_LEASE_SECONDS):
                     task.claimed_by.add(verifier)
@@ -142,6 +191,8 @@ class QuorumQuality:
             previous = task.progress.get(verifier)
             if previous is not None and previous[1] == total and done < previous[0]:
                 return True
+            if task.is_final and done > task.advanced.get(verifier, (0, 0))[0]:
+                task.advanced[verifier] = (done, monotonic())
             task.progress[verifier] = (done, total)
             return True
 
@@ -174,6 +225,8 @@ class QuorumQuality:
             task = self.tasks.get(task_id)
             if task is None or task.done.is_set():
                 return None  # Already decided, or abandoned. A late report changes nothing.
+            if task.deadline is not None and monotonic() >= task.deadline:
+                return None
             if report.get("checkpoint_hash") not in (task.checkpoint_hash, "0" * 64):
                 raise ValueError("report is for a different checkpoint")
             if report.get("job_id") != task.job_id or report.get("reference_checkpoint_hash") != task.reference_hash or report.get("is_final") is not task.is_final:
@@ -197,12 +250,14 @@ class QuorumQuality:
                 task.decision = decision
                 self.decided_reports[(task.job_id, task.checkpoint_hash)] = reports
                 task.done.set()
+            elif task.extended and self._extra_wait(task, monotonic()) <= 0:
+                task.done.set()  # a split vote can make quorum impossible before progress expires
         if self.on_report is not None:
             self.on_report(task.job_id, task.checkpoint_hash, report)
         return decision
 
 
-def quorum_decision_for_task(task: EvaluationTask, quorum: int, allowed: set[str]) -> str | None:
+def _votes(task: EvaluationTask, allowed: set[str]) -> dict[str, set[str]]:
     votes: dict[str, set[str]] = {"PASS": set(), "FAIL": set()}
     for report in task.reports:
         signer = str(report.get("signer", "")).lower()
@@ -211,6 +266,11 @@ def quorum_decision_for_task(task: EvaluationTask, quorum: int, allowed: set[str
         if report.get("checkpoint_hash") == "0" * 64 and report.get("verdict") != "FAIL":
             continue  # "Couldn't load it" can only ever count against a checkpoint.
         votes[report["verdict"]].add(signer)
+    return votes
+
+
+def quorum_decision_for_task(task: EvaluationTask, quorum: int, allowed: set[str]) -> str | None:
+    votes = _votes(task, allowed)
     if len(votes["FAIL"]) >= quorum:
         return "FAIL"
     if len(votes["PASS"]) >= quorum:

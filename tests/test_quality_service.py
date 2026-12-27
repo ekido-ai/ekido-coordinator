@@ -9,7 +9,7 @@ from unittest.mock import patch
 from eth_account import Account
 
 from ekido_core.signing import sign_document
-from ekido_coordinator.quality_service import QualityTimeout, QuorumQuality, quorum_decision
+from ekido_coordinator.quality_service import EvaluationStopped, EvaluationTask, QualityTimeout, QuorumQuality, quorum_decision
 
 KEYS = ["0x" + c * 64 for c in "123"]
 ADDRESSES = [Account.from_key(k).address for k in KEYS]
@@ -47,6 +47,130 @@ class Decision(unittest.TestCase):
 
     def test_other_checkpoint_does_not_count(self):
         self.assertIsNone(quorum_decision([report(KEYS[0]), report(KEYS[1], checkpoint="b" * 64)], CHECKPOINT, 2, self.allowed))
+
+
+class FinalWait(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.waits = []
+        self.svc = QuorumQuality(set(ADDRESSES), 2, 300, 1800)
+        self.clock = patch("ekido_coordinator.quality_service.monotonic", side_effect=lambda: self.now)
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+
+    def evaluate(self, steps, final=True):
+        def create(*args):
+            task = EvaluationTask(*args)
+
+            def wait(seconds):
+                self.assertFalse(self.svc.lock.locked())
+                self.assertGreater(seconds, 0)
+                self.waits.append(seconds)
+                end = self.now + seconds
+                steps.pop(0)(task.task_id)
+                if not task.done.is_set():
+                    self.now = end
+                return task.done.is_set()
+
+            task.done.wait = wait
+            return task
+
+        with patch("ekido_coordinator.quality_service.EvaluationTask", create):
+            return self.svc.evaluate("job", CHECKPOINT, None, is_final=final)
+
+    def progress(self, task, index, done, at, total=100):
+        self.now = at
+        self.svc.claim(ADDRESSES[index])
+        self.assertTrue(self.svc.record_progress(task, ADDRESSES[index], done, total))
+
+    def test_two_speeds_then_one_report_and_a_slow_verifier(self):
+        for verdict in ("PASS", "FAIL"):
+            self.now = 0
+            self.waits.clear()
+
+            def first(task):
+                self.progress(task, 0, 80, 1400)
+                self.progress(task, 1, 20, 1700)
+                self.assertIsNone(self.svc.claim(ADDRESSES[0]))
+
+            def faster(task):
+                self.svc.submit(task, report(KEYS[0], verdict))
+                self.progress(task, 1, 40, 1950)
+
+            def slower(task):
+                self.progress(task, 1, 75, 2500)
+
+            def finish(task):
+                self.now = 2820
+                self.svc.submit(task, report(KEYS[1], verdict))
+
+            self.assertEqual(self.evaluate([first, faster, slower, finish]), verdict)
+            self.assertEqual(self.waits, [1800, 200, 550, 550])
+
+    def test_repeats_reset_totals_and_zero_do_not_buy_time(self):
+        def first(task):
+            self.progress(task, 0, 12, 1300)
+            self.progress(task, 1, 11, 1600)
+            self.progress(task, 2, 0, 1700)
+
+        def repeat(task):
+            self.progress(task, 0, 1, 1810, 50)
+            self.progress(task, 0, 12, 1899, 50)
+
+        with self.assertRaises(QualityTimeout):
+            self.evaluate([first, repeat])
+        self.assertEqual(self.waits, [1800, 100])
+        self.assertFalse(self.svc.decided_reports)
+
+    def test_hard_limit_even_with_fresh_progress(self):
+        self.svc = QuorumQuality(set(ADDRESSES), 1, 300, 1800, 1900)
+        def late(task):
+            self.progress(task, 0, 99, 1899)
+            self.now = 1900
+            self.assertIsNone(self.svc.submit(task, report(KEYS[0])))
+
+        with self.assertRaises(QualityTimeout):
+            self.evaluate([lambda t: self.progress(t, 0, 1, 1799), late])
+        self.assertEqual(self.waits, [1800, 100])
+        self.assertFalse(self.svc.tasks)
+        self.assertEqual(QuorumQuality(set(ADDRESSES), 1, 300, 1800, 1).final_max, 1800)
+
+    def test_a_split_vote_cannot_be_added_together(self):
+        self.svc = QuorumQuality(set(ADDRESSES), 3, 300, 1800)
+        def split(task):
+            self.svc.submit(task, report(KEYS[0]))
+            self.svc.submit(task, report(KEYS[1], "FAIL"))
+            self.progress(task, 2, 1, 1799)
+
+        with self.assertRaises(QualityTimeout):
+            self.evaluate([split])
+        self.assertEqual(self.waits, [1800])
+
+    def test_a_split_during_the_extension_wakes_the_waiter(self):
+        def first(task):
+            self.svc.submit(task, report(KEYS[0]))
+            self.progress(task, 1, 10, 1700)
+
+        def split(task):
+            self.now = 1810
+            self.svc.submit(task, report(KEYS[1], "FAIL"))
+
+        with self.assertRaises(QualityTimeout):
+            self.evaluate([first, split])
+        self.assertEqual(self.now, 1810)
+        self.assertFalse(self.svc.decided_reports)
+
+    def test_non_final_wait_is_fixed(self):
+        self.svc = service(quorum=1, timeout=300)
+        with self.assertRaises(QualityTimeout):
+            self.evaluate([lambda t: self.progress(t, 0, 1, 299)], final=False)
+        self.assertEqual(self.waits, [300])
+
+    def test_shutdown_is_not_a_vote_or_timeout(self):
+        with self.assertRaises(EvaluationStopped):
+            self.evaluate([lambda t: self.svc.stop_final_checks()])
+        self.assertFalse(self.svc.tasks)
+        self.assertFalse(self.svc.decided_reports)
 
 
 class Flow(unittest.TestCase):
