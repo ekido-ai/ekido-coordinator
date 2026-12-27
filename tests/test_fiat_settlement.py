@@ -7,6 +7,7 @@ except ImportError:  # run as tests.<module> (the Postgres CI step)
 import io
 import unittest
 import urllib.error
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -88,6 +89,73 @@ class Settle(unittest.TestCase):
     def state_of(self, job_id):
         with Session(self.engine) as s:
             return s.get(Job, job_id).state
+
+    def test_lost_settle_reply_recovers_even_if_the_split_has_changed(self):
+        job_id = self.job("COMPLETED")
+
+        class LostReply(FakePlatform):
+            def order(self, job_id):
+                return dict(super().order(job_id), status="SETTLED" if self.settled else "HELD")
+
+            def settle(self, job_id, payouts):
+                if self.settled:
+                    if self.settled[0] != (job_id, payouts):
+                        raise RuntimeError("ALREADY_SETTLED with a different split")
+                    return
+                super().settle(job_id, payouts)
+                raise TimeoutError("reply lost")
+
+        platform = LostReply()
+        with self.assertRaises(TimeoutError):
+            FiatSettlement(self.engine, platform).on_job_finished(job_id)
+        self.assertEqual(self.state_of(job_id), "COMPLETED")
+        with Session(self.engine) as s:
+            s.get(Provider, self.keys["A"]).price_per_step = Decimal("0.002")
+            s.commit()
+        counts = FiatSettlement(self.engine, platform).sweep()
+        self.assertEqual((self.state_of(job_id), counts["error"], len(platform.settled)), ("SETTLED", 0, 1))
+
+    def test_crash_after_refund_confirmation_does_not_reverse_the_outcome(self):
+        job_id = self.job("COMPLETED", accepted=((5, "a"),))
+        with Session(self.engine) as s:
+            s.get(Provider, self.keys["A"]).price_per_step = Decimal(0)
+            s.commit()
+        with patch.object(self.service, "_close", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.service.on_job_finished(job_id)
+        self.assertEqual(self.state_of(job_id), "COMPLETED")
+        self.platform.order = lambda _: {"status": "REFUNDED", "provider_budget_paise": 10000}
+        with Session(self.engine) as s:
+            s.get(Provider, self.keys["A"]).price_per_step = Decimal("0.001")
+            s.commit()
+        FiatSettlement(self.engine, self.platform).sweep()
+        self.assertEqual((self.state_of(job_id), self.platform.refunded), ("REFUNDED", [job_id]))
+        self.assertEqual(self.platform.settled, [])
+
+    def test_concurrent_close_accepts_only_the_same_winning_transition(self):
+        job_id = self.job("COMPLETED")
+        transition = jobs.transition
+
+        def concurrent_transition(*args, **kwargs):
+            with patch.object(jobs, "transition", transition):
+                FiatSettlement(self.engine, self.platform)._close(job_id, "settled")
+            transition(*args, **kwargs)
+
+        with patch.object(jobs, "transition", concurrent_transition):
+            self.assertEqual(self.service.sweep()["error"], 0)
+        self.assertEqual(self.state_of(job_id), "SETTLED")
+
+    def test_direct_close_between_sweep_scan_and_dispatch_is_not_an_error(self):
+        job_id = self.job("COMPLETED")
+        dispatch = self.service.on_job_finished
+
+        def after_scan(key):
+            FiatSettlement(self.engine, self.platform).on_job_finished(key)
+            return dispatch(key)
+
+        with patch.object(self.service, "on_job_finished", after_scan):
+            counts = self.service.sweep()
+        self.assertEqual((self.state_of(job_id), len(self.platform.settled)), ("SETTLED", 1))
+        self.assertEqual(counts, {"settled": 0, "refunded": 0, "not-fiat": 0, "error": 0})
 
     def test_a_paid_or_refunded_job_reaches_an_ended_state_once(self):
         passed, failed, cancelled = self.job("COMPLETED"), self.job("FAILED", accepted=((5, "a"),)), self.job("CANCELLED", accepted=((5, "b"),))
