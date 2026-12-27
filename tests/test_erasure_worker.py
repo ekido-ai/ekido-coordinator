@@ -395,6 +395,15 @@ class Command(unittest.TestCase):
                 self.assertEqual(erasure_worker.main(["--database-url", "sqlite://", "--once"]), 0)
                 self.assertEqual(bucket.call_count, 1)
 
+    def test_an_error_fails_the_run_but_a_job_still_running_does_not(self):
+        env = {"INTERNAL_TOKEN": "test", "ARTIFACT_S3_BUCKET": ""}
+        for result, code in ((False, 0), (PermissionError("x"), 1)):
+            with (self.subTest(code=code), tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {**env, "ARTIFACT_DIR": root}, clear=True),
+                  patch.object(HttpPlatformClient, "tasks", return_value=[{"id": "t", "kind": "job_data", "ref": "j"}]), patch.object(HttpPlatformClient, "failed") as failed,
+                  patch.object(ErasureWorker, "_erase", side_effect=[result]), patch.object(erasure_worker.log, "error"), patch("sys.stdout", new_callable=io.StringIO)):
+                self.assertEqual(erasure_worker.main(["--database-url", "sqlite://", "--once"]), code)
+                failed.assert_called_once_with("t")
+
     def test_it_refuses_to_start_without_a_database_or_a_token(self):
         old = os.environ.pop("INTERNAL_TOKEN", None)
         try:
