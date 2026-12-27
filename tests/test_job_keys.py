@@ -8,6 +8,7 @@ import base64
 import logging
 import unittest
 from decimal import Decimal
+from unittest import mock
 from unittest.mock import AsyncMock
 
 from eth_account import Account
@@ -267,6 +268,14 @@ class WrapperConfigTests(unittest.TestCase):
             self.assertIsNotNone(app)
         finally:
             job_keys._wrapper = saved
+
+    def test_google_kms_needs_a_full_key_name(self):
+        name = "projects/p/locations/asia-south1/keyRings/ekido/cryptoKeys/ekido-data"
+        with mock.patch.object(jobkeys.GcpKmsWrapper, "from_google", side_effect=lambda key: jobkeys.GcpKmsWrapper(object(), key)) as made:
+            self.assertIsInstance(job_keys.make_wrapper("gcp-kms", key_id=name), jobkeys.GcpKmsWrapper)
+            made.assert_called_once_with(name)
+            with self.assertRaises(jobkeys.JobKeyError):  # the AWS alias is the setting's default: refuse it at startup
+                job_keys.make_wrapper("gcp-kms")
 
     def test_the_default_setting_is_not_local(self):
         from ekido_coordinator.main import Settings

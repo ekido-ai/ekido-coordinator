@@ -57,9 +57,9 @@ class Settings(BaseSettings):
     database_url: str = "sqlite://"
     demo_mode: bool = False
     api_token: str = ""  # Lets another machine use the operator API. Empty means only this machine can.
-    # How a job's encryption key is stored at rest (A12): "kms" on staging and live, "local" for tests and a laptop.
-    job_key_wrap: str = ""  # no default: startup refuses unless "kms", or "local" with LOCAL_WRAP_IDENTITY (tests and laptops)
-    kms_key_id: str = "alias/ekido-data"
+    # How a job's encryption key is stored at rest (A12): "gcp-kms" on Google Cloud, "kms" on AWS, "local" for tests and a laptop.
+    job_key_wrap: str = ""  # no default: startup refuses unless "gcp-kms", "kms", or "local" with LOCAL_WRAP_IDENTITY (tests and laptops)
+    kms_key_id: str = "alias/ekido-data"  # with "gcp-kms": projects/P/locations/L/keyRings/R/cryptoKeys/K
     kms_region: str = "ap-south-1"
     local_wrap_identity: str = ""  # an age secret key, for "local" only; empty means a throwaway key
     # A13: send each run the job's public key so its checkpoints are written encrypted. Leave off until the verifier can read them.
