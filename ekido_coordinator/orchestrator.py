@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -450,7 +451,7 @@ class Orchestrator:
                 return None
             self._probation_done[job_id] = fencing_token
             reference_hash = reference.manifest_hash if reference else None
-        thread = threading.Thread(target=self._run_probation, args=(job_id, checkpoint.manifest_hash, reference_hash, fencing_token), daemon=True, name="probation")
+        thread = threading.Thread(target=copy_context().run, args=(self._run_probation, job_id, checkpoint.manifest_hash, reference_hash, fencing_token), daemon=True, name="probation")
         thread.start()
         return thread
 
@@ -581,7 +582,7 @@ class Orchestrator:
             except Exception:
                 log.exception("final evaluation retry failed for job %s", job_id)
 
-        threads = [threading.Thread(target=ask, args=(job_id,), daemon=True, name=f"final-check-{job_id[:8]}") for job_id in self.pending_evaluations()]
+        threads = [threading.Thread(target=copy_context().run, args=(ask, job_id), daemon=True, name=f"final-check-{job_id[:8]}") for job_id in self.pending_evaluations()]
         for thread in threads:
             thread.start()
         return threads

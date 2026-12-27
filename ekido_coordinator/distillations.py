@@ -30,6 +30,7 @@ from ekido_core import distill_contract
 from ekido_core.recipes import recipe
 
 from .models import DistillationJob
+from .request_id import forward_request_id
 
 log = logging.getLogger(__name__)
 
@@ -105,6 +106,7 @@ class PlatformReports:
     def _post(self, path: str, body: dict) -> None:
         request = urllib.request.Request(self._base + path, method="POST", data=json.dumps(body).encode("utf-8"),
                                          headers={"X-Internal-Token": self._token, "Content-Type": "application/json"})
+        forward_request_id(request)
         try:
             with self._open(request, self._timeout) as response:
                 response.read(100_000)

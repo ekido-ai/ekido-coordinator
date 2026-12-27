@@ -37,6 +37,7 @@ from ekido_core.job_states import JobState
 
 from . import jobs as job_service
 from .models import Job
+from .request_id import forward_request_id
 
 log = logging.getLogger(__name__)
 ENDED = (JobState.COMPLETED.value, JobState.FAILED.value, JobState.CANCELLED.value)
@@ -72,6 +73,7 @@ class HttpPlatformPayments:
         if body is not None:
             data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
         request = urllib.request.Request(self._base + path, method=method, headers=headers, data=data)
+        forward_request_id(request)
         try:
             with self._open(request, self._timeout) as response:
                 return json.loads(response.read(2_000_000) or b"null")

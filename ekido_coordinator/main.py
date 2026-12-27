@@ -41,6 +41,7 @@ from .agent_gateway import AgentGateway
 from .api_guard import ApiGuard
 from .public_view import Redactor, load_identities
 from .rate_limit import RateLimiter
+from .request_id import RequestApp
 from .trusted_proxies import Networks, parse_proxies, proxy_client
 from .artifacts import ArtifactError, ArtifactStore, S3Blobs, UploadBudget, UploadBudgetExceeded
 from .model_bundle import bundle as model_bundle
@@ -434,7 +435,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         if sweeper is not None:
             sweeper.cancel()
 
-    app = FastAPI(title="Ekido Coordinator", version="0.1.0", lifespan=lifespan)
+    app = RequestApp(title="Ekido Coordinator", version="0.1.0", lifespan=lifespan)
     # A public server shows job pages to anyone, with provider identities replaced (public_view.py, decision 8).
     redactor = Redactor(lambda: load_identities(engine), secret=settings.api_token) if settings.public_read else None
     app.add_middleware(ApiGuard, token=settings.api_token, allowed_origins=settings.cors_origins, open_api=settings.open_api, public_read=settings.public_read, redactor=redactor)
