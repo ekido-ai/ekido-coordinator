@@ -137,6 +137,26 @@ class OnPostgres(unittest.TestCase):
         with self.assertLogs("ekido_coordinator.orchestrator", level="ERROR"):
             self.assertEqual(orchestrator.end_stuck_checks(6), [stuck])
 
+    def test_a_device_reads_only_the_data_of_its_own_job(self):
+        # The rule looks inside the job's JSON.
+        from unittest.mock import Mock
+
+        from ekido_coordinator.agent_gateway import AgentGateway
+        from ekido_coordinator.models import Provider, Wallet
+
+        wallet = Wallet(address="0x" + "d" * 40, role="provider")
+        self.session.add(wallet)
+        self.session.flush()
+        runner, stranger = Provider(name="A", wallet_id=wallet.id, kind="REAL"), Provider(name="B", wallet_id=wallet.id, kind="REAL")
+        self.session.add_all([runner, stranger])
+        self.session.flush()
+        job = jobs.create_job(self.session, spec={"dataset": {"sha256": "a" * 64}}, policy={}, budget=Decimal("1"), deadline_seconds=600)
+        jobs.assign(self.session, job, runner.id, {})
+        job.state = "RUNNING"
+        self.session.commit()
+        gateway = AgentGateway(self.connection, Mock())
+        self.assertEqual([gateway.may_read(p, d) for p in (runner.id, stranger.id) for d in ("a" * 64, "b" * 64)], [True, False, False, False])
+
 
 if __name__ == "__main__":
     unittest.main()

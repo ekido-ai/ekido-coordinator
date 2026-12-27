@@ -9,6 +9,7 @@ import json
 import logging
 import unittest
 import urllib.error
+from unittest.mock import patch
 from decimal import Decimal
 
 from eth_account import Account
@@ -76,6 +77,19 @@ class Base(unittest.TestCase):
 
 
 class Passes(Base):
+    def test_restart_between_key_destruction_and_acknowledgement(self):
+        first, second = self.job(), self.job()
+        platform = FakePlatform([self.task(first), self.task(second)])
+        with patch.object(platform, "complete", side_effect=SystemExit), self.assertRaises(SystemExit):
+            ErasureWorker(self.engine, platform).run_once()
+        stamp = self.key(first).destroyed_at
+        self.assertIsNotNone(stamp)
+        self.assertIsNone(self.key(second).destroyed_at)
+        self.assertEqual(ErasureWorker(self.engine, platform).run_once()["done"], 2)
+        self.assertEqual(self.key(first).destroyed_at, stamp)
+        self.assertIsNone(self.key(second).wrapped_identity)
+        self.assertEqual(platform.done, [f"t-{first}", f"t-{second}"])
+
     def test_an_ended_jobs_key_is_destroyed_and_the_task_is_done(self):
         ids = [self.job(state) for state in ("SETTLED", "FAILED", "CANCELLED", "REFUNDED")]
         platform = FakePlatform([self.task(i) for i in ids])

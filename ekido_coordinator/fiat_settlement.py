@@ -118,13 +118,20 @@ class FiatSettlement:
             if job is None or job.state not in ENDED:
                 raise ValueError(f"job {job_id} has not ended")
             state = job.state
-            payouts = self._earned(session, job) if state == JobState.COMPLETED.value else {}
         try:
             if state != JobState.COMPLETED.value:
                 self.platform.refund(job_id)
                 self._close(job_id, "refunded")  # FAILED becomes REFUNDED; a CANCELLED job stays cancelled
                 return "refunded"
             info = self.platform.order(job_id)
+            # A previous POST may have committed before we lost its reply. Provider rates
+            # can change between attempts, so never reconstruct a split already paid.
+            if info.get("status") in ("SETTLED", "REFUNDED"):
+                outcome = info["status"].lower()
+                self._close(job_id, outcome)
+                return outcome
+            with Session(self.engine) as session:
+                payouts = self._earned(session, session.get(Job, job_id))
             split = split_paise(int(info["provider_budget_paise"]), payouts)
             if not split:  # a passed job that earned nothing: nobody to pay, so the customer gets it back
                 self.platform.refund(job_id)
@@ -149,8 +156,14 @@ class FiatSettlement:
         with Session(self.engine) as session:
             job = session.get(Job, job_id)
             targets = steps.get((job.state, outcome), ()) if job is not None else ()
-            for target in targets:
-                job_service.transition(session, job, target, reason=f"Rupee payment {outcome} by the Platform", actor="fiat-settlement")
+            try:
+                for target in targets:
+                    job_service.transition(session, job, target, reason=f"Rupee payment {outcome} by the Platform", actor="fiat-settlement")
+            except job_service.StaleVersion:
+                # transition rolled back. Only a matching concurrent close is success.
+                if session.get(Job, job_id).state != targets[-1].value:
+                    raise
+                return
             if targets:
                 session.commit()
 
@@ -204,7 +217,9 @@ class FiatSettlement:
             ids = list(session.scalars(select(Job.id).where(Job.state.in_(ENDED))))
         for job_id in ids:
             try:
-                counts[self.on_job_finished(job_id)] += 1
+                outcome = self.on_job_finished(job_id)
+                if outcome != "done":  # the direct callback won after the scan
+                    counts[outcome] += 1
             except Exception:
                 log.exception("fiat settlement of job %s failed", job_id)
                 counts["error"] += 1
