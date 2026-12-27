@@ -42,19 +42,22 @@ _wrapper: IdentityWrapper | None = None
 
 
 def make_wrapper(mode: str, *, key_id: str = jobkeys.KMS_KEY_ALIAS, region: str = "ap-south-1", local_identity: str = "") -> IdentityWrapper:
-    """`kms` for staging and live; `local` for tests and a laptop, and only with a configured identity.
+    """`gcp-kms` for a server on Google Cloud (`key_id` is the key's full name), `kms` for one on AWS; `local` for tests and a
+    laptop, and only with a configured identity.
 
     This fails closed. A wrapper whose key disappears when the process stops would make every job's data unreadable after the
     next restart, with no error until someone tries to decrypt, so there is no default and no throwaway key: an empty mode,
     `local` without `LOCAL_WRAP_IDENTITY`, or anything else is refused here, at startup."""
     if mode == "kms":
         return jobkeys.KmsWrapper.from_boto3(region_name=region, key_id=key_id)
+    if mode == "gcp-kms":
+        return jobkeys.GcpKmsWrapper.from_google(key_id)
     if mode == "local":
         if not local_identity:
-            raise ValueError("JOB_KEY_WRAP=local needs LOCAL_WRAP_IDENTITY (an age secret key), or job keys cannot be read after a restart; use JOB_KEY_WRAP=kms on a server")
+            raise ValueError("JOB_KEY_WRAP=local needs LOCAL_WRAP_IDENTITY (an age secret key), or job keys cannot be read after a restart; use JOB_KEY_WRAP=gcp-kms or kms on a server")
         return jobkeys.LocalWrapper(local_identity)
     shown = mode if re.fullmatch(r"[A-Za-z_-]{0,12}", mode) else "<hidden: not a mode name>"  # a secret pasted into this setting must never be echoed
-    raise ValueError(f"JOB_KEY_WRAP must be set to 'kms' (servers) or 'local' with LOCAL_WRAP_IDENTITY (tests and laptops); got {shown!r}")
+    raise ValueError(f"JOB_KEY_WRAP must be set to 'gcp-kms' or 'kms' (servers) or 'local' with LOCAL_WRAP_IDENTITY (tests and laptops); got {shown!r}")
 
 def configure(wrapper: IdentityWrapper) -> None:
     global _wrapper
