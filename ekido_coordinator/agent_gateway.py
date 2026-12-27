@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ekido_core.compiler import ProbeResult
+from ekido_core.job_states import JobState
 from ekido_core.signing import recover_document_signer, verify_document
 
 from . import job_keys
@@ -66,6 +67,14 @@ class Connection:
     fencing_token: int | None = None
     last_step: int | None = None
     attempt: int | None = None
+    # Hashes this device may fetch besides its job's dataset: the checkpoint its run starts from, and the data of probes under way.
+    run_files: frozenset[str] = frozenset()
+    probe_files: list[str] = field(default_factory=list)
+
+
+def _digest(entry: object) -> str | None:
+    value = entry.get("sha256") if isinstance(entry, dict) else None
+    return value if isinstance(value, str) else None
 
 
 class AgentGateway:
@@ -96,6 +105,9 @@ class AgentGateway:
         request_id = secrets.token_hex(8)
         future: concurrent.futures.Future = concurrent.futures.Future()
         self._pending_probes[request_id] = future
+        connection, data = self.connections.get(provider_id), _digest((config.get("spec") or {}).get("dataset"))
+        if connection is not None and data:
+            connection.probe_files.append(data)
         try:
             self._send_blocking(provider_id, "cmd.probe", {"request_id": request_id, "config": config})
             result = future.result(timeout=PROBE_TIMEOUT)
@@ -107,6 +119,8 @@ class AgentGateway:
             return ProbeResult(ok=False, error="Probe didn't complete: the provider disconnected")
         finally:
             self._pending_probes.pop(request_id, None)
+            if connection is not None and data:
+                connection.probe_files.remove(data)
         return ProbeResult(
             ok=bool(result.get("ok")),
             oom=bool(result.get("oom")),
@@ -125,6 +139,8 @@ class AgentGateway:
             if other is not connection and other.job_id == config["job_id"]:
                 other.job_id = None
         connection.job_id, connection.fencing_token, connection.last_step, connection.attempt = config["job_id"], config["fencing_token"], None, config.get("attempt")
+        files = (config.get("resume_manifest") or {}).get("files") or {}
+        connection.run_files = frozenset(digest for digest in map(_digest, files.values()) if digest)
         self._send_blocking(provider_id, "cmd.start_run", {"config": config}, job_id=config["job_id"], fencing_token=config["fencing_token"])
 
     def stop_run(self, provider_id: str, job_id: str, fencing_token: int) -> None:
@@ -141,6 +157,27 @@ class AgentGateway:
         """The worker running this job now. The newest fencing token wins, should two ever claim it."""
         current = [(c.fencing_token or 0, provider_id) for provider_id, c in self.connections.items() if c.job_id == job_id]
         return max(current)[1] if current else None
+
+    def may_read(self, owner: str, digest: str) -> bool:
+        """Whether the holder of an artifact token may fetch this file. Anyone can join as a provider, and a job's public page shows its
+        dataset's hash, so knowing a hash proves nothing. Our verifiers read everything. A device reads the dataset of a job it holds
+        now, the checkpoint that run starts from, and the dataset of a probe while the probe runs."""
+        if owner.startswith("verifier:"):
+            return True
+        connection = self.connections.get(owner)
+        if connection is not None and digest in connection.probe_files:
+            return True
+        dataset = Job.spec["dataset"]["sha256"].as_string()
+        with Session(self.engine) as session:
+            holds = session.scalar(select(Job.id).join(JobAssignment, JobAssignment.job_id == Job.id).where(
+                JobAssignment.provider_id == owner, JobAssignment.fencing_token == Job.fencing_token,
+                Job.state.in_((JobState.ASSIGNED.value, JobState.RUNNING.value, JobState.RECOVERING.value)), dataset == digest).limit(1))
+            if holds is not None:
+                return True
+            if connection is None or connection.job_id is None or digest not in connection.run_files:
+                return False
+            # The files of a checkpoint were named by the device that made it. It could name a customer's dataset there.
+            return session.scalar(select(Job.id).where(dataset == digest).limit(1)) is None
 
     # ----------------------------------------------------------- connection
 
@@ -205,6 +242,7 @@ class AgentGateway:
             if previous is not None:
                 # A reconnecting agent keeps the record of what it was running.
                 connection.job_id, connection.fencing_token, connection.last_step, connection.attempt = previous.job_id, previous.fencing_token, previous.last_step, previous.attempt
+                connection.run_files = previous.run_files
                 self.upload_tokens.pop(previous.token, None)
             self.connections[provider_id] = connection
             self.upload_tokens[token] = provider_id

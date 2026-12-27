@@ -85,6 +85,8 @@ class DirectUploadRoutes(unittest.TestCase):
         self.app.state.gateway.upload_tokens["tok"] = "provider-1"
         self.client = TestClient(self.app)
         self.auth = {"Authorization": "Bearer tok"}
+        self.app.state.gateway.upload_tokens["check"] = "verifier:0x1"  # a device may read only its own job's files (test_artifact_access.py)
+        self.reader = {"Authorization": "Bearer check"}
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -94,17 +96,17 @@ class DirectUploadRoutes(unittest.TestCase):
         offer = self.client.post(f"/artifacts/{sha(data)}/upload-url", json={"bytes": len(data)}, headers=self.auth).json()
         self.assertIn("url", offer)
         self.s3.put_via_link(offer["url"], data, offer["headers"]["x-amz-checksum-sha256"])
-        link = self.client.get(f"/artifacts/{sha(data)}/download-url", headers=self.auth)
+        link = self.client.get(f"/artifacts/{sha(data)}/download-url", headers=self.reader)
         self.assertEqual(link.status_code, 200)
         # An older worker still gets the bytes through the coordinator.
-        self.assertEqual(self.client.get(f"/artifacts/{sha(data)}", headers=self.auth).content, data)
+        self.assertEqual(self.client.get(f"/artifacts/{sha(data)}", headers=self.reader).content, data)
 
     def test_tampered_upload_is_refused_by_the_checksum(self):
         data = b"real"
         offer = self.client.post(f"/artifacts/{sha(data)}/upload-url", json={"bytes": len(data)}, headers=self.auth).json()
         with self.assertRaises(ValueError):
             self.s3.put_via_link(offer["url"], b"fake", offer["headers"]["x-amz-checksum-sha256"])
-        self.assertEqual(self.client.get(f"/artifacts/{sha(data)}/download-url", headers=self.auth).status_code, 404)
+        self.assertEqual(self.client.get(f"/artifacts/{sha(data)}/download-url", headers=self.reader).status_code, 404)
 
     def test_existing_blob_needs_no_upload(self):
         data = b"already here"
@@ -112,7 +114,7 @@ class DirectUploadRoutes(unittest.TestCase):
         answer = self.client.post(f"/artifacts/{sha(data)}/upload-url", json={"bytes": len(data)}, headers=self.auth).json()
         self.assertEqual(answer, {"exists": True})
         # Blobs on the coordinator's disk are served from there, not linked.
-        self.assertEqual(self.client.get(f"/artifacts/{sha(data)}/download-url", headers=self.auth).status_code, 404)
+        self.assertEqual(self.client.get(f"/artifacts/{sha(data)}/download-url", headers=self.reader).status_code, 404)
 
     def test_links_need_a_token_and_a_valid_digest(self):
         self.assertEqual(self.client.post(f"/artifacts/{'a' * 64}/upload-url", json={"bytes": 1}).status_code, 401)
@@ -133,7 +135,8 @@ class DirectUploadsOff(unittest.TestCase):
             client = TestClient(app)
             auth = {"Authorization": "Bearer tok"}
             self.assertEqual(client.post(f"/artifacts/{'a' * 64}/upload-url", json={"bytes": 1}, headers=auth).status_code, 404)
-            self.assertEqual(client.get(f"/artifacts/{'a' * 64}/download-url", headers=auth).status_code, 404)
+            app.state.gateway.upload_tokens["check"] = "verifier:0x1"
+            self.assertEqual(client.get(f"/artifacts/{'a' * 64}/download-url", headers={"Authorization": "Bearer check"}).status_code, 404)
 
 
 class RemoteRetention(unittest.TestCase):
