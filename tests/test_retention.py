@@ -117,6 +117,27 @@ class KeepSetAndQuarantine(unittest.TestCase):
             keep = keep_set(session, NOW)
         self.assertEqual(blobs("shared") - keep, set())  # nothing the live job needs is missing
 
+    def test_training_data_stays_while_its_job_may_need_it(self):
+        """No checkpoint names a job's dataset, so it looked like an unused upload after a day. A replacement device or a verifier
+        still fetches it then: a job can wait longer than that for either."""
+        with Session(self.engine) as session:
+            def add(label, state, ended_days_ago=None):
+                job = jobs.create_job(session, spec={"total_logical_steps": 1, "dataset": {"sha256": digest(label), "bytes": 5}}, policy={}, budget=Decimal("1"), deadline_seconds=600)
+                job.state = state
+                if ended_days_ago is not None:
+                    session.add(JobTransition(job_id=job.id, seq=50, from_state="RUNNING", to_state=state, created_at=NOW - timedelta(days=ended_days_ago)))
+
+            for state in ("OPEN", "RUNNING", "RECOVERING", "VALIDATING", "COMPLETED"):
+                add(f"data-{state}", state, ended_days_ago=30)  # however old
+            add("ended-lately", "SETTLED", 6)
+            add("ended-long-ago", "SETTLED", 8)
+            add("failed-long-ago", "FAILED", 8)
+            session.commit()
+            kept = keep_set(session, NOW)
+        self.assertEqual({label for label in ("data-OPEN", "data-RUNNING", "data-RECOVERING", "data-VALIDATING", "data-COMPLETED",
+                                              "ended-lately", "ended-long-ago", "failed-long-ago") if digest(label) in kept},
+                         {"data-OPEN", "data-RUNNING", "data-RECOVERING", "data-VALIDATING", "data-COMPLETED", "ended-lately"})
+
     def test_settled_job_keeps_the_verdicts_final_checkpoint(self):
         with Session(self.engine) as session:
             job = self.make_job(session, "SETTLED", ended_days_ago=10)

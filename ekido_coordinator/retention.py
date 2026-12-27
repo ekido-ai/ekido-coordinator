@@ -8,7 +8,8 @@ Rules (decided 15 Nov 2026):
   (the rollback target and one more), and every REJECTED one as evidence.
 - A job that has ended (settled, refunded, cancelled or failed) keeps everything for 7 days after it ended, then only
   its final checkpoint, until 90 days after it ended.
-- A blob no checkpoint references is kept for 24 hours, because uploads land before their manifest commits.
+- A job's dataset is kept until 7 days after the job ended: a replacement device and the verifiers fetch it at any time before.
+- A blob no job or checkpoint references is kept for 24 hours, because uploads land before their manifest commits.
 - A blob is kept if any checkpoint needs it. Storage is content-addressed, so this is the reference count.
 
 Removing a blob moves it to quarantine, never deletes it. Quarantine folders older than 30 days are purged.
@@ -98,17 +99,26 @@ def _final_hash(verdict: dict | None) -> str | None:
     return None if set(value) == {"0"} else value
 
 
+def _ended_at(session: Session, job_id: str, state: str, created_at: datetime) -> datetime | None:
+    """When the job ended, or None while it is still in progress."""
+    if state not in ENDED_STATES:
+        return None
+    return session.scalar(select(func.max(JobTransition.created_at)).where(JobTransition.job_id == job_id)) or created_at
+
+
 def keep_set(session: Session, now: datetime) -> set[str]:
-    """Every blob digest some checkpoint still needs."""
+    """Every blob digest some job or checkpoint still needs."""
     keep: set[str] = set()
+    dataset = Job.spec["dataset"]["sha256"].as_string()
+    for job_id, state, created_at, digest in session.execute(select(Job.id, Job.state, Job.created_at, dataset).where(dataset.is_not(None))).all():
+        ended_at = _ended_at(session, job_id, state, created_at)
+        if ended_at is None or now - _utc(ended_at) < ENDED_GRACE:
+            keep.add(digest)
     job_ids = session.scalars(select(Checkpoint.job_id).distinct()).all()
     for job_id in job_ids:
         job = session.get(Job, job_id)
         rows = list(session.scalars(select(Checkpoint).where(Checkpoint.job_id == job_id)))
-        ended_at = None
-        if job is not None and job.state in ENDED_STATES:
-            last = session.scalar(select(func.max(JobTransition.created_at)).where(JobTransition.job_id == job_id))
-            ended_at = last or job.created_at
+        ended_at = _ended_at(session, job_id, job.state, job.created_at) if job is not None else None
         settlement = session.scalar(select(Settlement).where(Settlement.job_id == job_id))
         final_hash = _final_hash(settlement.verdict if settlement else None)
         for row in rows_to_keep(rows, ended_at=ended_at, final_hash=final_hash, now=now):
