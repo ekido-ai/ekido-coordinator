@@ -26,7 +26,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from sqlalchemy import and_, create_engine, func, or_, select, update
+from sqlalchemy import and_, create_engine, func, inspect, or_, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, defer, load_only
 from sqlalchemy.pool import StaticPool
@@ -313,6 +313,10 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
     # in apps/coordinator/alembic, which the service runs before it starts (ExecStartPre).
     if engine.dialect.name == "sqlite":
         Base.metadata.create_all(engine)
+        # Existing SQLite installations do not run Alembic.
+        with engine.begin() as connection:
+            if "data_erased_at" not in {c["name"] for c in inspect(connection).get_columns("jobs")}:
+                connection.exec_driver_sql("ALTER TABLE jobs ADD COLUMN data_erased_at DATETIME")
 
     bus = EventBus()
     store = ArtifactStore(Path(settings.artifact_dir))
@@ -718,6 +722,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
     def download_model(job_id: str, session: Session = Depends(get_session)) -> Response:
         """The job's final accepted model as a zip: weights, manifest, workload and a script to try it."""
         job = load_job(session, job_id)
+        if job.data_erased_at is not None:
+            raise HTTPException(status_code=410, detail="This job's data has been erased.")
         checkpoint = session.scalars(
             select(Checkpoint).where(Checkpoint.job_id == job_id, Checkpoint.state == "ACCEPTED").order_by(Checkpoint.logical_step.desc()).limit(1)
         ).first()

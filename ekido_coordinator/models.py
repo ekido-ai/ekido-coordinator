@@ -115,6 +115,7 @@ class Job(Timestamped, Base):
     budget: Mapped[Decimal] = mapped_column(Numeric(20, 6))
     deadline: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     state: Mapped[str] = mapped_column(String(32), default="OPEN")
+    data_erased_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Optimistic lock: every state change must name the version it read.
     state_version: Mapped[int] = mapped_column(Integer, default=0)
     # Only ever increases. A write carrying an older token comes from a zombie worker and is refused.

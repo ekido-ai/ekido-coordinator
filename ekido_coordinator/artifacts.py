@@ -83,6 +83,16 @@ class ArtifactStore:
         os.replace(source, target)
         return target
 
+    def delete(self, digest: str) -> None:
+        self.path_for(digest).unlink(missing_ok=True)
+        try:
+            days = list(self.quarantine_root.iterdir())
+        except FileNotFoundError:
+            return
+        for day in days:
+            if DAY_PATTERN.fullmatch(day.name):
+                (day / digest).unlink(missing_ok=True)
+
     def restore(self, digest: str) -> bool:
         """Puts a quarantined blob back. Returns False if no quarantined copy exists."""
         if not self.quarantine_root.is_dir():
@@ -264,6 +274,10 @@ class S3Blobs:
                 digest = item["Key"][len(self.PREFIX):]
                 if SHA256_PATTERN.fullmatch(digest):
                     yield digest, item["Size"], item["LastModified"]
+
+    def delete(self, digest: str) -> None:
+        if self.exists(digest):
+            self.client.delete_object(Bucket=self.bucket, Key=self.key(digest))
 
     def quarantine(self, digest: str, now: datetime) -> str:
         """Copy to quarantine first, then remove the original, so a failure in between loses nothing."""
