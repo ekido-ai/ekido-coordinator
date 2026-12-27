@@ -421,6 +421,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         bus.bind_loop(asyncio.get_running_loop())
+        await asyncio.to_thread(gateway.orchestrator.remember_interrupted_runs)
         monitor = asyncio.create_task(gateway.monitor())
 
         async def fiat_sweeper() -> None:
