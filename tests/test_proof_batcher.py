@@ -230,8 +230,10 @@ class SaltTests(Base):
         self.add(2)
         self.batcher.run_once()
         text = json.dumps(proof_for_job(self.session, "job-x1"))
-        for secret in (proof.payouts_salt, *self.SPLIT, "6300", "2700", "salt"):
+        for secret in (proof.payouts_salt, *self.SPLIT, "salt"):
             self.assertNotIn(secret, text)
+        for amount in ("6300", "2700"):  # as a number of its own: a random hash can contain these digits
+            self.assertNotRegex(text, rf"(?<![0-9a-fA-F]){amount}(?![0-9a-fA-F])")
 
     def test_a_customer_cannot_confirm_a_guessed_split_from_their_record(self):
         proof = self.record()
