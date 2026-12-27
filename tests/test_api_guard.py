@@ -52,6 +52,14 @@ class ApiGuardTest(unittest.TestCase):
         response = TestClient(build(), **LOCAL).get("/jobs", headers={"X-Forwarded-For": "203.0.113.9"})
         self.assertEqual(response.status_code, 401)
 
+    def test_trusted_proxy_still_needs_operator_token(self):
+        client = TestClient(build(api_token="secret", trusted_proxies="10.0.0.0/8"),
+                            base_url=LOCAL["base_url"], client=("10.0.0.1", 50000))
+        self.assertEqual(client.get("/jobs").status_code, 401)
+        via = {"X-Forwarded-For": "127.0.0.1"}
+        self.assertEqual(client.get("/jobs", headers=via).status_code, 401)
+        self.assertEqual(client.get("/jobs", headers={**via, "Authorization": "Bearer secret"}).status_code, 200)
+
     def test_a_tunnel_reaches_only_the_routes_with_their_own_proof(self):
         """Cloudflare Tunnel and ngrok connect from loopback, under their own host name, and add X-Forwarded-For."""
         client = TestClient(build(), base_url="https://demo.example-tunnel.dev", client=("127.0.0.1", 50000))

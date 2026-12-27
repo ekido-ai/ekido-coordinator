@@ -18,6 +18,8 @@ from dataclasses import dataclass
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from .trusted_proxies import Networks, proxy_client
+
 READ_METHODS = {"GET", "HEAD", "OPTIONS"}
 # A verifier on another machine polls about once a second, with a session token, so the per-address write limit would refuse it
 # (ekido-internal#193). Its routes are not limited per address, **except `/verifier/session`**: that one is open to anyone and checks a
@@ -40,7 +42,7 @@ def _loopback(host: str | None) -> bool:
         return False
 
 
-def client_key(scope: Scope) -> str | None:
+def client_key(scope: Scope, proxies: Networks = ()) -> str | None:
     """The address to limit, or None for this machine's own traffic."""
     client = scope.get("client")
     host = client[0] if client else None
@@ -49,7 +51,7 @@ def client_key(scope: Scope) -> str | None:
         if not forwarded:
             return None
         return forwarded.split(",")[0].strip()[:64] or None
-    return host or "unknown"
+    return proxy_client(host or "unknown", scope.get("headers", []), proxies)
 
 
 class TokenBuckets:
@@ -78,9 +80,10 @@ class TokenBuckets:
 
 
 class RateLimiter:
-    def __init__(self, app: ASGIApp, *, reads_per_minute: int, writes_per_minute: int, enabled: bool = True, clock=time.monotonic) -> None:
+    def __init__(self, app: ASGIApp, *, reads_per_minute: int, writes_per_minute: int, enabled: bool = True, clock=time.monotonic, proxies: Networks = ()) -> None:
         self.app = app
         self.enabled = enabled
+        self.proxies = proxies
         self.reads = TokenBuckets(reads_per_minute, clock)
         self.writes = TokenBuckets(writes_per_minute, clock)
 
@@ -88,7 +91,7 @@ class RateLimiter:
         if not self.enabled or scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
-        key = client_key(scope)
+        key = client_key(scope, self.proxies)
         path = scope.get("path", "")
         if key is not None and path.startswith(VERIFIER_PREFIX) and not path.startswith(VERIFIER_LIMITED):
             key = None  # a signed-in verifier: see VERIFIER_PREFIX
