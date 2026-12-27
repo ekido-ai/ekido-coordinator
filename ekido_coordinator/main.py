@@ -20,7 +20,7 @@ from typing import Any, Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import and_, create_engine, func, or_, select
 from sqlalchemy.engine import Engine
@@ -157,6 +157,19 @@ class VerifierJobKeyRequest(StrictModel):
 
 class ClaimTaskRequest(StrictModel):
     address: str
+
+
+class VerifierProgressRequest(StrictModel):
+    address: str
+    task_id: str = Field(min_length=1, max_length=128)
+    done: int = Field(strict=True, ge=0)
+    total: int = Field(strict=True, ge=1, le=100_000)
+
+    @model_validator(mode="after")
+    def check_bounds(self) -> "VerifierProgressRequest":
+        if self.done > self.total:
+            raise ValueError("done must be at most total")
+        return self
 
 
 class SubmitVerdictRequest(StrictModel):
@@ -617,7 +630,9 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
 
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
-        return job_view(load_job(session, job_id))
+        job = load_job(session, job_id)
+        progress = quality.check_progress(job_id) if isinstance(quality, QuorumQuality) else None
+        return {**job_view(job), "check_progress": progress}
 
     @app.post("/jobs/{job_id}/cancel")
     def cancel_job(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
@@ -970,6 +985,14 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
             "reference_manifest": reference.manifest if reference else None,
             "expected_signer": candidate.signer,
         }
+
+    @app.post("/verifier/tasks/progress")
+    def report_task_progress(body: VerifierProgressRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        """In-memory progress from a verifier working on a claimed task. Never stored in the database or emitted as an event."""
+        require_verifier_session(body.address, authorization)
+        if not isinstance(quality, QuorumQuality) or not quality.record_progress(body.task_id, body.address, body.done, body.total):
+            raise HTTPException(status_code=409, detail="task is not active or not claimed by this verifier")
+        return {"ok": True}
 
     @app.post("/verifier/tasks/job-key")
     def verifier_job_key(body: VerifierJobKeyRequest, session: Session = Depends(get_session), authorization: str | None = Header(default=None)) -> dict[str, Any]:
