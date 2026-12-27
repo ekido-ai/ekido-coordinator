@@ -179,6 +179,115 @@ class Placement(Fixture):
         self.assertEqual(decisions[self.a]["decision"], "ACCEPTED")
 
 
+class Restart(Fixture):
+    def restart(self):
+        from fastapi.testclient import TestClient
+        from ekido_coordinator.main import Settings, create_app
+
+        app = create_app(Settings(database_url="sqlite://", _env_file=None), engine=self.engine, quality=self.quality)
+        self.orch = app.state.gateway.orchestrator
+        self.orch.agents = self.net
+        self.finished = []
+        self.orch.on_job_finished = self.finished.append
+        client = TestClient(app)
+        self.enterContext(client)
+
+    def test_assigned_device_gone_and_no_replacement_ends_once(self):
+        self.orch.start_job(self.job_id)
+        self.net.connected.clear()
+        self.restart()
+        self.orch.retry_waiting()
+        self.orch.retry_waiting()
+        self.assertEqual((self.state(), self.finished), ("FAILED", [self.job_id]))
+
+    def test_running_device_gone_resumes_checkpoint_on_replacement(self):
+        self.started_job()
+        tip = self.checkpoint(100, "0x" + "a" * 40)
+        self.net.connected.remove(self.a)
+        self.restart()
+        self.orch.retry_waiting()
+        self.orch.retry_waiting()
+        self.assertEqual([p for p, _ in self.net.started], [self.a, self.b])
+        self.assertEqual(self.net.started[-1][1]["resume_from_hash"], tip.manifest_hash)
+        self.orch.on_run_started(self.job_id, 2)
+        self.assertEqual(self.state(), "RUNNING")
+
+    def test_interrupted_after_fence_before_reassignment(self):
+        self.started_job()
+        with mock.patch.object(self.orch, "_recover", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.orch.on_failure(self.job_id, provider_id=self.a, cause="DISCONNECT", fencing_token=1)
+        self.restart()
+        self.orch.retry_waiting()
+        self.assertEqual(self.net.started[-1][0], self.b)
+        self.assertEqual(self.net.started[-1][1]["fencing_token"], 2)
+
+    def test_replacement_gone_before_run_started(self):
+        self.started_job()
+        self.orch.on_failure(self.job_id, provider_id=self.a, cause="DISCONNECT", fencing_token=1)
+        self.net.connected.clear()
+        self.restart()
+        self.orch.retry_waiting()
+        self.assertEqual((self.state(), self.finished), ("FAILED", [self.job_id]))
+        self.assertGreater(self.job().fencing_token, 2)
+
+    def test_reconnected_worker_is_left_alone_until_it_disconnects(self):
+        self.started_job()
+        self.restart()
+        self.orch.retry_waiting()
+        self.assertEqual((self.state(), self.job().fencing_token), ("RUNNING", 1))
+        self.net.connected.clear()
+        self.orch.retry_waiting()
+        self.assertEqual(self.state(), "FAILED")
+
+    def test_paid_check_unavailable_does_not_drop_interrupted_run(self):
+        self.started_job()
+        self.net.connected.remove(self.a)
+        self.restart()
+        self.orch.may_retry = mock.Mock(side_effect=[TimeoutError(), False, True])
+        with self.assertLogs("ekido_coordinator.orchestrator", level="ERROR"):
+            self.orch.retry_waiting()
+        self.orch.retry_waiting()
+        self.assertEqual(len(self.net.started), 1)
+        self.orch.retry_waiting()
+        self.assertEqual(self.net.started[-1][0], self.b)
+
+    def test_open_warning_survives_restart_and_new_assignment_is_not_recovered(self):
+        self.net.connected.clear()
+        self.assertEqual(self.orch.start_job(self.job_id), "OPEN")
+        self.restart()
+        self.net.connected.add(self.a)
+        self.assertEqual(self.orch.retry_waiting(), [self.job_id])
+        self.net.connected.clear()
+        self.orch.retry_waiting()
+        self.assertEqual(self.state(), "ASSIGNED")
+
+    def test_validating_after_restart_goes_only_to_final_checks(self):
+        self.started_job()
+        self.checkpoint(300, "0x" + "a" * 40)
+        self.orch.quality = None
+        self.assertEqual(self.orch.on_run_finished(self.job_id, 1), "VALIDATING")
+        self.net.connected.clear()
+        self.restart()
+        self.orch.retry_waiting()
+        self.assertEqual(self.orch.pending_evaluations(), [self.job_id])
+        for thread in self.orch.retry_final_checks():
+            thread.join(5)
+        self.assertEqual((self.state(), self.finished), ("COMPLETED", [self.job_id]))
+
+    def test_restart_after_validating_commit_before_missing_checkpoint_failure(self):
+        self.started_job()
+        self.checkpoint(100, "0x" + "a" * 40)
+        with mock.patch.object(self.orch, "on_failure", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.orch.on_run_finished(self.job_id, 1)
+        self.assertEqual(self.state(), "VALIDATING")
+        self.net.connected.clear()
+        self.restart()
+        self.orch.retry_waiting()
+        for thread in self.orch.retry_final_checks():
+            thread.join(5)
+        self.assertEqual((self.state(), self.finished), ("FAILED", [self.job_id]))
+
+
 class Recovery(Fixture):
     def fail(self, **kw):
         return self.orch.on_failure(self.job_id, provider_id=self.a, cause="PROCESS_EXIT", injected=True, **kw)

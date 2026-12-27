@@ -32,6 +32,7 @@ log = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 6
 DEFAULT_PROBATION_STEPS = 50
+DEVICE_STATES = (JobState.ASSIGNED, JobState.RUNNING, JobState.RECOVERING)
 
 
 # How many times a job's final checkpoint may fail evaluation (for reasons other than the recipe's quality bar) before
@@ -79,6 +80,7 @@ class Orchestrator:
         self._placing: set[str] = set()  # jobs whose first placement is running right now (probes take a while)
         self._placing_lock = threading.Lock()
         self._seen_online: dict[str, set[str]] = {}  # waiting job -> providers that were connected at the last look
+        self._interrupted: dict[str, tuple[int, str]] = {}
         self.may_retry = None  # Called with a job ID before a waiting job is started later. False: nobody is paying for it now.
         # (provider, workload key) -> what real probes found. In memory: a restart simply measures again.
         self._qualified: dict[tuple[str, str, float | None], Decision] = {}
@@ -341,12 +343,49 @@ class Orchestrator:
 
     # ------------------------------------------------------- public actions
 
+    def remember_interrupted_runs(self) -> None:
+        """Snapshot before accepting connections. Never race a new placement or recovery."""
+        with Session(self.engine) as session:
+            rows = session.execute(select(Job.id, Job.fencing_token, Job.state).where(
+                Job.state.in_((*DEVICE_STATES, JobState.VALIDATING))))
+            self._interrupted = {key: (token, state) for key, token, state in rows}
+
+    def _retry_interrupted(self) -> None:
+        # By the first placement tick agents have had time to reconnect. A socket
+        # lost across restart cannot trigger the gateway's normal disconnect hook.
+        for job_id, (token, state) in list(self._interrupted.items()):
+            try:
+                with Session(self.engine) as session:
+                    job = session.get(Job, job_id)
+                    if job is None or job.fencing_token != token or (job.state != state and job.state != JobState.RUNNING):
+                        del self._interrupted[job_id]
+                        continue
+                    if job.state == JobState.VALIDATING:
+                        # on_run_finished commits VALIDATING before it checks for a final checkpoint.
+                        if self._final_checkpoint(session, job) is not None:
+                            del self._interrupted[job_id]
+                            continue
+                    owner = session.scalar(select(JobAssignment.provider_id).where(
+                        JobAssignment.job_id == job_id, JobAssignment.fencing_token == token))
+                    if state != JobState.VALIDATING and owner and self.agents.is_connected(owner):
+                        continue
+                if self.may_retry is not None and not self.may_retry(job_id):
+                    continue
+                if state != JobState.VALIDATING and owner and self.agents.is_connected(owner):
+                    continue  # reconnected during the payment check
+                cause = "NO_FINAL_CHECKPOINT" if state == JobState.VALIDATING else "COORDINATOR_RESTART"
+                self.on_failure(job_id, provider_id=owner, cause=cause, fencing_token=token)
+                del self._interrupted[job_id]
+            except Exception:
+                log.exception("could not resume interrupted job %s", job_id)
+
     def retry_waiting(self) -> list[str]:
         """Tries again to place jobs that were activated while no provider could take them, when a provider has connected since the last
         look. Without this such a job stays OPEN for ever: placement otherwise runs only at activation. Returns the jobs it placed.
 
-        Only a job with a NO_PROVIDER warning is retried. That warning is written by `start_job` alone, so the job got through
+        Only an OPEN job with a NO_PROVIDER warning is retried for first placement. That warning is written by `start_job` alone, so the job got through
         activation (funded, or a rupee job the Platform had checked); a job that was created and never activated is left alone."""
+        self._retry_interrupted()
         with Session(self.engine) as session:
             providers = session.scalars(select(Provider.id)).all()
             warning = select(DashboardEventRow.pk).where(DashboardEventRow.job_id == Job.id,
@@ -485,11 +524,26 @@ class Orchestrator:
                 # A report from an attempt that's already been replaced. Recovering again would kill the replacement.
                 log.info("ignoring failure from stale token %s on job %s", fencing_token, job_id)
                 return job.state
-            if job.state not in (JobState.ASSIGNED.value, JobState.RUNNING.value, JobState.VALIDATING.value):
+            restarting = cause == "COORDINATOR_RESTART" and fencing_token is not None
+            if restarting and job.state == JobState.VALIDATING:
+                return job.state  # the final check took over while we checked payment
+            interrupted = restarting and job.state == JobState.RECOVERING
+            if not interrupted and job.state not in (JobState.ASSIGNED.value, JobState.RUNNING.value, JobState.VALIDATING.value):
                 return job.state  # Duplicate report, or the job is already finished.
 
+            if interrupted and provider_id is None:
+                # The previous process fenced the worker but never assigned its successor.
+                previous = session.scalar(select(JobAssignment).where(JobAssignment.job_id == job_id)
+                                          .order_by(JobAssignment.fencing_token.desc()).limit(1))
+                record = session.scalar(select(RecoveryEvent).where(RecoveryEvent.job_id == job_id, RecoveryEvent.attempt == job.attempt))
+                if record is None:
+                    record = RecoveryEvent(job_id=job_id, attempt=job.attempt, kind="FAILURE", cause=cause, detected_at=datetime.now(timezone.utc))
+                    session.add(record)
+                return self._recover(session, job, record, previous.provider_id if previous else None, previous.exec_config if previous else None, None)
+
             self._emit(session, "failure.detected", job.id, {"provider_id": provider_id, "cause": cause, "injected": injected, "last_step": last_step})
-            self._move(session, job, JobState.RECOVERING, f"{cause}{' (injected)' if injected else ''}")
+            if not interrupted:
+                self._move(session, job, JobState.RECOVERING, f"{cause}{' (injected)' if injected else ''}")
 
             # Fence before anything else, so the old worker can't write from this moment on.
             old = session.scalar(select(JobAssignment).where(JobAssignment.job_id == job.id, JobAssignment.fencing_token == job.fencing_token))
@@ -552,6 +606,13 @@ class Orchestrator:
                     log.info("could not reach provider %s to stop its run", old.provider_id)
             return self._recover(session, job, record, target_provider, old_exec, None)
 
+    @staticmethod
+    def _final_checkpoint(session: Session, job: Job) -> Checkpoint | None:
+        return session.scalar(select(Checkpoint).where(
+            Checkpoint.job_id == job.id, Checkpoint.state.in_(("VERIFIED", "ACCEPTED")),
+            Checkpoint.logical_step >= job.spec["total_logical_steps"]
+        ).order_by(Checkpoint.logical_step.desc()).limit(1))
+
     def on_run_finished(self, job_id: str, fencing_token: int, *, background: bool = False) -> str:
         """Finished training doesn't complete the job. Only the Quality Guard can."""
         with Session(self.engine) as session:
@@ -560,10 +621,7 @@ class Orchestrator:
             if job.state != JobState.RUNNING.value:
                 return job.state
             self._move(session, job, JobState.VALIDATING, "Training finished, final evaluation running")
-            tip = session.scalar(
-                select(Checkpoint).where(Checkpoint.job_id == job.id, Checkpoint.state.in_(("VERIFIED", "ACCEPTED"))).order_by(Checkpoint.logical_step.desc()).limit(1)
-            )
-            if tip is None or tip.logical_step < job.spec["total_logical_steps"]:
+            if self._final_checkpoint(session, job) is None:
                 # A provider saying it's finished without a final checkpoint proves nothing.
                 session.commit()
                 return self.on_failure(job_id, provider_id=None, cause="NO_FINAL_CHECKPOINT", fencing_token=fencing_token)
@@ -657,10 +715,8 @@ class Orchestrator:
                 job = session.get(Job, job_id)
                 if job.state != JobState.VALIDATING.value or self.quality is None:
                     return job.state
-                tip = session.scalar(
-                    select(Checkpoint).where(Checkpoint.job_id == job.id, Checkpoint.state.in_(("VERIFIED", "ACCEPTED"))).order_by(Checkpoint.logical_step.desc()).limit(1)
-                )
-                if tip is None or tip.logical_step < job.spec["total_logical_steps"]:
+                tip = self._final_checkpoint(session, job)
+                if tip is None:
                     return job.state
                 reference = job_service.latest_accepted_checkpoint(session, job)
                 tip_hash = tip.manifest_hash
