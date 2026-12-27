@@ -76,13 +76,19 @@ class ChainIndexer:
             session.commit()
             return end - start + 1
 
-    def run_forever(self, idle: float = 15.0) -> None:
+    def run_forever(self, idle: float = 15.0, slowest: float = 300.0) -> None:
+        failures = 0
         while not self._stop.is_set():
             try:
                 advanced = self.sync_once()
-            except Exception:
-                log.exception("chain index sync failed; retrying")
-                advanced = 0
+                failures = 0
+            except Exception as error:
+                # A failure can last (an RPC that dropped old history fails every time), so wait longer after each one.
+                pause = min(idle * 2**min(failures, 10), slowest)
+                failures += 1
+                log.error("chain index sync failed (%s in a row), next try in %.0f s: %s", failures, pause, error, exc_info=failures == 1)
+                self._stop.wait(pause)
+                continue
             # Fewer blocks than a full step means we reached the head. A new block arrives every ~2 s, so without
             # this pause the loop would chase each one and call the RPC several times a second, forever.
             if advanced < self.step:

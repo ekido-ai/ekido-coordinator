@@ -80,6 +80,24 @@ class ChainIndexTest(unittest.TestCase):
         self.assertEqual(waits, [15, 15, 15])
         self.assertLessEqual(len([c for c in rpc.calls if c[0] == "eth_getLogs"]), 6)
 
+    def test_a_lasting_failure_is_retried_more_and_more_slowly_then_recovers(self):
+        rpc = FakeRpc(head=1000, logs=[])
+        ix = ChainIndexer(engine(), rpc, [ESCROW], from_block=900, step=500)
+        real, tries, waits = ix.sync_once, [], []
+
+        def flaky():
+            tries.append(1)
+            if len(tries) in range(1, 8) or len(tries) == 9:
+                raise RuntimeError("pruned history unavailable")
+            return real()
+
+        ix.sync_once = flaky
+        ix._stop.wait = lambda seconds: (waits.append(seconds), len(waits) >= 9 and ix.stop())[0]
+        with self.assertLogs("ekido.chain_index", "ERROR") as logs:
+            ix.run_forever(idle=15, slowest=300)
+        self.assertEqual(waits, [15, 30, 60, 120, 240, 300, 300, 15, 15])  # the eighth worked, so the ninth starts again at 15
+        self.assertEqual(sum("Traceback" in line for line in logs.output), 2)  # once per run of failures
+
     def test_public_endpoint_serves_raw_logs(self):
         app = create_app(Settings(database_url="sqlite://", _env_file=None))
         r = TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 1)).get("/chain/logs?from_block=0")
