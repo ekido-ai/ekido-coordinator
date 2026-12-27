@@ -701,14 +701,21 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
             path = store.path_for(digest)
             if path.is_file():
                 data = path.read_bytes()
-                if hashlib.sha256(data).hexdigest() != digest:
-                    raise HTTPException(status_code=500, detail="stored weights don't match their hash")
             elif blobs is not None and blobs.exists(digest):
                 data = blobs.open(digest).read()
             else:
                 raise HTTPException(status_code=404, detail="the model's weights are no longer stored")
         except ArtifactError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise HTTPException(status_code=500, detail="stored weights don't match their hash")
+        if checkpoint.manifest.get("format") == "GPCK/2":  # stored encrypted to the job's key: the customer gets the weights, not the locked file
+            try:
+                data = job_keys.open_model(session, job.id, data, entry.get("plaintext_sha256"))
+            except job_keys.KeyRefused as refused:
+                if refused.code == "NO_KEY":
+                    raise HTTPException(status_code=410, detail="this job's data was deleted, so its model can't be opened any more") from None
+                raise HTTPException(status_code=500, detail="the stored model couldn't be opened") from None
         body = model_bundle(job.id, job.spec, checkpoint.manifest, checkpoint.manifest_hash, checkpoint.logical_step, data)
         name = f"ekido-model-{job.id[:8]}.zip"
         return Response(body, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{name}"'})

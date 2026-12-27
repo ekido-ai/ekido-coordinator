@@ -156,3 +156,30 @@ def release_to_verifier(session: Session, *, job_id: str, verifier_recipient: st
         raise KeyRefused("BAD_RECIPIENT") from None
     finally:
         del identity
+
+
+def open_model(session: Session, job_id: str, sealed: bytes, plaintext_sha256: str | None, wrapper: IdentityWrapper | None = None) -> bytes:
+    """A finished job's encrypted weights, opened for the customer's own download. The caller must already know the job's model was accepted.
+
+    Unlike a release, this works after the job has ended (that is when a customer downloads) and the identity never leaves this
+    function. Once the key was destroyed ("delete my data") nothing can open the model: `NO_KEY`. The result must match the
+    plaintext hash the provider signed in the manifest, so what the customer gets is what the verifiers judged."""
+    row = session.scalar(select(JobKey).where(JobKey.job_id == job_id))
+    if row is None or row.destroyed_at is not None or row.wrapped_identity is None:
+        raise KeyRefused("NO_KEY")
+    try:
+        identity = jobkeys.unwrap_job_key(row.wrapped_identity, job_id, wrapper or get_wrapper()).identity
+    except JobKeyError:
+        log.error("job %s: could not unwrap its key", job_id)
+        raise KeyRefused("UNWRAP_FAILED") from None
+    try:
+        opened = jobkeys.decrypt_bytes(sealed, identity)
+    except JobKeyError:
+        log.error("job %s: its key does not open the stored model", job_id)
+        raise KeyRefused("DECRYPT_FAILED") from None
+    finally:
+        del identity
+    if jobkeys.sha256_hex(opened) != plaintext_sha256:
+        log.error("job %s: the opened model does not match its manifest", job_id)
+        raise KeyRefused("HASH_MISMATCH")
+    return opened
