@@ -102,10 +102,11 @@ class ErasureWorker:
     def __init__(self, engine: Engine, platform: PlatformClient, store: ArtifactStore, blobs: S3Blobs | None = None):
         self.engine, self.platform = engine, platform
         self.store, self.blobs = store, blobs
+        self.broken = 0  # tasks of the last pass that hit an error, unlike a job that is only still running
 
     def run_once(self, limit: int = 100) -> dict[str, int]:
         """One pass over the pending tasks. Returns how many were done, asked to retry, or skipped."""
-        counts = {"done": 0, "retry": 0, "skipped": 0}
+        counts, self.broken = {"done": 0, "retry": 0, "skipped": 0}, 0
         for task in self.platform.tasks(limit):
             if task.get("kind") != "job_data":
                 counts["skipped"] += 1
@@ -113,6 +114,7 @@ class ErasureWorker:
             try:
                 finished = self._erase(task["ref"])
             except Exception as exc:  # one bad job must not stop the others; the Platform counts the failed attempt
+                self.broken += 1
                 log.error("erasure task %s failed: %s", task.get("id"), type(exc).__name__)  # its text could name a file or a customer's row
                 finished = False
             if finished:
@@ -188,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
     worker = ErasureWorker(create_engine_for(args.database_url, settings), HttpPlatformClient(args.platform_url, token), ArtifactStore(root), blobs)
     if args.once:
         print(json.dumps(worker.run_once()))
-        return 0
+        return 1 if worker.broken else 0  # the timer's run then counts as failed, and the monitor reports it
     worker.run_forever(args.interval)
     return 0
 
