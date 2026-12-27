@@ -46,6 +46,9 @@ class AgentLink(Protocol):
     def is_connected(self, provider_id: str) -> bool:
         """True while the provider's agent holds an open connection."""
 
+    def has_run(self, provider_id: str, job_id: str, fencing_token: int) -> bool:
+        """Whether a connected agent still has this run, by what it said when it connected. True for an older agent, which doesn't say."""
+
     def probe(self, provider_id: str, config: dict) -> ProbeResult:
         """Runs one memory probe of this config on the provider and returns what it measured."""
 
@@ -350,9 +353,12 @@ class Orchestrator:
                 Job.state.in_((*DEVICE_STATES, JobState.VALIDATING))))
             self._interrupted = {key: (token, state) for key, token, state in rows}
 
+    def _still_on(self, provider_id: str, job_id: str, token: int) -> bool:
+        return self.agents.is_connected(provider_id) and self.agents.has_run(provider_id, job_id, token)
+
     def _retry_interrupted(self) -> None:
-        # By the first placement tick agents have had time to reconnect. A socket
-        # lost across restart cannot trigger the gateway's normal disconnect hook.
+        # By the first placement tick agents have had time to reconnect. A socket lost across a restart cannot trigger the gateway's
+        # normal disconnect hook, and a device that came back without its run (the start never reached it) would never report an end.
         for job_id, (token, state) in list(self._interrupted.items()):
             try:
                 with Session(self.engine) as session:
@@ -367,11 +373,11 @@ class Orchestrator:
                             continue
                     owner = session.scalar(select(JobAssignment.provider_id).where(
                         JobAssignment.job_id == job_id, JobAssignment.fencing_token == token))
-                    if state != JobState.VALIDATING and owner and self.agents.is_connected(owner):
+                    if state != JobState.VALIDATING and owner and self._still_on(owner, job_id, token):
                         continue
                 if self.may_retry is not None and not self.may_retry(job_id):
                     continue
-                if state != JobState.VALIDATING and owner and self.agents.is_connected(owner):
+                if state != JobState.VALIDATING and owner and self._still_on(owner, job_id, token):
                     continue  # reconnected during the payment check
                 cause = "NO_FINAL_CHECKPOINT" if state == JobState.VALIDATING else "COORDINATOR_RESTART"
                 self.on_failure(job_id, provider_id=owner, cause=cause, fencing_token=token)

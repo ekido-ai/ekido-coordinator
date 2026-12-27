@@ -67,6 +67,8 @@ class Connection:
     fencing_token: int | None = None
     last_step: int | None = None
     attempt: int | None = None
+    said_running: bool = False  # its hello says what it is running; an older agent's doesn't
+    running: tuple[object, object] | None = None  # (job_id, fencing_token) from that hello
     # Hashes this device may fetch besides its job's dataset: the checkpoint its run starts from, and the data of probes under way.
     run_files: frozenset[str] = frozenset()
     probe_files: list[str] = field(default_factory=list)
@@ -93,6 +95,10 @@ class AgentGateway:
 
     def is_connected(self, provider_id: str) -> bool:
         return provider_id in self.connections
+
+    def has_run(self, provider_id: str, job_id: str, fencing_token: int) -> bool:
+        connection = self.connections.get(provider_id)
+        return connection is not None and (not connection.said_running or connection.running == (job_id, fencing_token))
 
     def _send_blocking(self, provider_id: str, message_type: str, payload: dict, **fields) -> None:
         connection = self.connections.get(provider_id)
@@ -239,6 +245,10 @@ class AgentGateway:
             previous = self.connections.get(provider_id)
             token = secrets.token_urlsafe(32)
             connection = Connection(provider_id, worker_key, websocket, token, last_seq=hello.get("seq", 0))
+            payload = hello.get("payload") or {}
+            connection.said_running = "running" in payload
+            if isinstance(payload.get("running"), dict):
+                connection.running = (payload["running"].get("job_id"), payload["running"].get("fencing_token"))
             if previous is not None:
                 # A reconnecting agent keeps the record of what it was running.
                 connection.job_id, connection.fencing_token, connection.last_step, connection.attempt = previous.job_id, previous.fencing_token, previous.last_step, previous.attempt

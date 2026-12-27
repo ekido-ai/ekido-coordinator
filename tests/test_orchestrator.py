@@ -32,10 +32,14 @@ class FakeNetwork:
         self.started = []
         self.stopped = []
         self.fail_start = set()
+        self.idle = set()  # connected again after a restart, but without the run they had
         self.speed = 10.0
 
     def is_connected(self, provider_id):
         return provider_id in self.connected
+
+    def has_run(self, provider_id, job_id, fencing_token):
+        return provider_id not in self.idle
 
     def probe(self, provider_id, config):
         needed = 300 + 100 * config["exec"]["micro_batch"]
@@ -238,6 +242,14 @@ class Restart(Fixture):
         self.net.connected.clear()
         self.orch.retry_waiting()
         self.assertEqual(self.state(), "FAILED")
+
+    def test_a_device_that_came_back_without_its_run_is_replaced(self):
+        self.started_job()
+        self.restart()
+        self.net.idle.add(self.a)
+        self.orch.retry_waiting()
+        self.assertEqual([p for p, _ in self.net.started], [self.a, self.b])
+        self.assertEqual(self.job().fencing_token, 2)
 
     def test_paid_check_unavailable_does_not_drop_interrupted_run(self):
         self.started_job()

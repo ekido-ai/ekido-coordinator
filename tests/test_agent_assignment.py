@@ -6,10 +6,11 @@ except ImportError:  # run as tests.<module> (the Postgres CI step)
     from tests import wrapper_setup  # noqa: F401
 import unittest
 from decimal import Decimal
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from eth_account import Account
 from sqlalchemy.orm import Session
+from starlette.websockets import WebSocketDisconnect
 
 from ekido_core.signing import sign_document
 from ekido_coordinator import jobs
@@ -20,7 +21,7 @@ from ekido_coordinator.models import Provider, Wallet
 KEY = "0x" + "a" * 64
 
 
-class AssignmentOwnership(unittest.IsolatedAsyncioTestCase):
+class Assigned(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.app = create_app(Settings(database_url="sqlite://", _env_file=None))
         self.gateway = self.app.state.gateway
@@ -37,6 +38,8 @@ class AssignmentOwnership(unittest.IsolatedAsyncioTestCase):
             self.a, self.b, self.job, self.token = a.id, b.id, job.id, job.fencing_token
             session.commit()
 
+
+class AssignmentOwnership(Assigned):
     def connection(self, provider):
         return Connection(provider, Account.from_key(KEY).address.lower(), AsyncMock(), "token", job_id=self.job, fencing_token=self.token)
 
@@ -66,3 +69,39 @@ class AssignmentOwnership(unittest.IsolatedAsyncioTestCase):
         await self.deliver(connection, "run.progress")
         self.gateway.orchestrator.emit_live.assert_called_once()
         self.assertEqual(connection.last_step, 10)
+
+
+class ReconnectedRun(Assigned):
+    """What a device says it is running when it connects, for a coordinator that restarted and remembers nothing."""
+
+    async def connect(self, **payload):
+        seen, socket = [], AsyncMock()
+
+        async def receive():
+            if socket.receive_json.await_count == 1:
+                return {"type": "agent.hello", "seq": 1, "payload": payload}
+            seen.append(self.gateway.has_run(self.a, self.job, self.token))
+            raise WebSocketDisconnect()
+
+        socket.receive_json.side_effect = receive
+        with patch.object(self.gateway, "_authenticate_hello", return_value=(self.a, "0x" + "2" * 40)):
+            await self.gateway.handle(socket)
+        return seen
+
+    async def test_only_the_same_attempt_counts(self):
+        self.assertEqual(await self.connect(running={"job_id": self.job, "fencing_token": self.token}), [True])
+        self.assertEqual(await self.connect(running={"job_id": self.job, "fencing_token": self.token - 1}), [False])
+        self.assertEqual(await self.connect(running={"job_id": "another", "fencing_token": self.token}), [False])
+        self.assertEqual(await self.connect(running=None), [False])
+        self.assertEqual(await self.connect(running="nonsense"), [False])
+
+    async def test_an_older_agent_that_does_not_say_is_believed(self):
+        self.assertEqual(await self.connect(), [True])
+
+    async def test_a_device_that_is_not_connected_has_no_run(self):
+        self.assertFalse(self.gateway.has_run(self.a, self.job, self.token))
+
+
+
+if __name__ == "__main__":
+    unittest.main()
