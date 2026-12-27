@@ -487,6 +487,11 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
             raise HTTPException(status_code=401, detail="a valid artifact token is required")
         return owner
 
+    def readable_artifact(digest: str, owner: str = Depends(require_artifact_token)) -> str:
+        if not gateway.may_read(owner, digest):
+            raise HTTPException(status_code=403, detail="this file does not belong to a job this device is running")
+        return digest
+
     def get_session():
         with Session(engine) as session:
             yield session
@@ -964,7 +969,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         return {"sha256": digest, "bytes": size}
 
     @app.get("/artifacts/{digest}")
-    def get_artifact(digest: str, _: str = Depends(require_artifact_token)) -> Any:
+    def get_artifact(digest: str = Depends(readable_artifact)) -> Any:
         try:
             path = store.path_for(digest)
             if not path.is_file() and blobs is not None and blobs.exists(digest):
@@ -1000,7 +1005,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         return offer
 
     @app.get("/artifacts/{digest}/download-url")
-    def artifact_download_url(digest: str, _: str = Depends(require_artifact_token)) -> dict[str, Any]:
+    def artifact_download_url(digest: str = Depends(readable_artifact)) -> dict[str, Any]:
         """A presigned S3 link when the blob is in the bucket. 404 otherwise: the worker then downloads through GET."""
         try:
             if blobs is None or store.exists(digest) or not blobs.exists(digest):
