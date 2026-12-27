@@ -1,6 +1,7 @@
 """Start the hosted coordinator after checking its signing role on Base Sepolia."""
 from __future__ import annotations
 
+import os
 import sys
 
 import uvicorn
@@ -52,7 +53,7 @@ def main() -> None:
     except Exception:
         # RPC URLs and Pydantic validation errors can contain environment values.
         sys.exit("Sepolia coordinator startup failed. Check the configured network, escrow, signer role, verifier set and database.")
-    uvicorn.run(app, host="127.0.0.1", port=8003, log_level="info")
+    uvicorn.run(app, host=os.getenv("COORDINATOR_HOST", "127.0.0.1"), port=8003, log_level="info")
 
 
 if __name__ == "__main__":
