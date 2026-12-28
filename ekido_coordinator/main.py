@@ -118,6 +118,8 @@ class Settings(BaseSettings):
     # Example generation (ticket #154). Off until a device can run it: while off, POST /distillations refuses, so no order waits on it.
     distillation_enabled: bool = False
     escrow_address: str = ""
+    anchor_address: str = ""  # Optional ProofAnchor contract; when empty, the batcher loop stays off.
+    anchor_interval_seconds: float = Field(default=300.0, gt=0, allow_inf_nan=False)
     coordinator_private_key: str = ""
     explorer_url: str = ""
 
@@ -425,11 +427,27 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
 
         ChainIndexer(engine, RpcLogs(settings.index_rpc_url), [a.strip() for a in settings.index_addresses.split(",") if a.strip()], settings.index_from_block).start()
 
+    anchor_batcher = None
+    if settings.anchor_address and settings.rpc_url and settings.coordinator_private_key:
+        from .proof_batcher import Batcher, Web3AnchorClient
+
+        anchor_batcher = Batcher(engine, Web3AnchorClient(settings.rpc_url, settings.anchor_address, settings.coordinator_private_key))
+
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         bus.bind_loop(asyncio.get_running_loop())
         await asyncio.to_thread(gateway.orchestrator.remember_interrupted_runs)
         monitor = asyncio.create_task(gateway.monitor())
+
+        async def proof_anchor_loop() -> None:
+            while True:
+                await asyncio.sleep(settings.anchor_interval_seconds)
+                try:
+                    await asyncio.to_thread(anchor_batcher.run_once)
+                except Exception:
+                    logging.getLogger(__name__).exception("proof anchor batch failed")
+
+        anchorer = asyncio.create_task(proof_anchor_loop()) if anchor_batcher is not None else None
 
         async def fiat_sweeper() -> None:
             while True:  # finishes jobs whose settlement call failed (the Platform was down); both Platform calls are idempotent
@@ -470,6 +488,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
             quality.stop_final_checks()
         if sweeper is not None:
             sweeper.cancel()
+        if anchorer is not None:
+            anchorer.cancel()
 
     app = RequestApp(title="Ekido Coordinator", version="0.1.0", lifespan=lifespan)
     # A public server shows job pages to anyone, with provider identities replaced (public_view.py, decision 8).
