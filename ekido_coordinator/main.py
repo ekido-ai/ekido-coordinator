@@ -233,11 +233,14 @@ LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
 
 def caller_ip(request: Request, proxies: Networks = ()) -> str:
-    """The address used for provider join limits."""
+    """The address used for provider join limits. Local Caddy appends the client address last."""
     host = request.client.host if request.client else "unknown"
-    forwarded = request.headers.get("x-forwarded-for")
-    if host in LOOPBACK and forwarded:
-        return forwarded.split(",")[0].strip()[:64] or host
+    if host in LOOPBACK:
+        entries = [part.strip() for key, value in request.headers.raw if key.lower() == b"x-forwarded-for"
+                   for part in value.decode("latin-1").split(",") if part.strip()]
+        if entries:
+            return entries[-1][:64]
+        return host
     return proxy_client(host, request.headers.raw, proxies) if proxies else host
 
 
@@ -699,8 +702,9 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
     def cancel_job(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
         job = load_job(session, job_id)
         if job.state != JobState.CANCELLED.value:  # Cancelling twice is a no-op, not an error.
+            previous = job.state
             job_service.transition(session, job, JobState.CANCELLED, reason="client cancelled", actor="client")
-            event = record_event(session, app.state.bus, "job.state_changed", job.id, {"from": "OPEN", "to": "CANCELLED", "reason": "client cancelled"})
+            event = record_event(session, app.state.bus, "job.state_changed", job.id, {"from": previous, "to": "CANCELLED", "reason": "client cancelled"})
             session.commit()
             app.state.bus.publish(event)
         return job_view(job)
