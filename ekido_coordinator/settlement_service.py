@@ -365,7 +365,28 @@ class SettlementService:
         result = self._finalize_with_retries(onchain_id)
         self._emit_tx(job_id, result)
         self._set_status(job_id, "SETTLED", finalize_tx=result.tx_hash)
+        self._record_job_proof(job_id, verdict)
         self._finish_job(job_id, passed=verdict["passed"])
+
+    def _record_job_proof(self, job_id: str, verdict: dict) -> None:
+        """Best-effort proof recording for settled passing jobs. Never blocks or fails on-chain finalization."""
+        if not verdict.get("passed"):
+            return
+        payouts = {str(address): int(amount) for address, amount in zip(verdict.get("payees", []), verdict.get("amounts", [])) if int(amount) > 0}
+        if not payouts:
+            return
+        try:
+            from ekido_core.canonical import document_hash
+            from . import proof_batcher
+
+            verdict_hash = document_hash(verdict)
+            with Session(self.engine) as session:
+                job = session.get(Job, job_id)
+                if job is None:
+                    return
+                proof_batcher.record_proof(session, job_id=job_id, terms_hash=job.spec_hash, verdict_hash=verdict_hash, payouts=payouts)
+        except Exception:
+            log.exception("couldn't record proof for settled job %s", job_id)
 
     def _settlement_failed(self, job_id: str) -> None:
         log.exception("settlement of job %s stopped", job_id)

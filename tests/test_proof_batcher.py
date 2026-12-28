@@ -389,5 +389,35 @@ class RealContractTests(Base):
         self.assertTrue(verify_on_chain(self.session, client, "job-0009"))
 
 
+class SettlementHookTests(Base):
+    def test_record_job_proof_stores_passing_split_and_skips_failed(self):
+        from datetime import datetime, timedelta, timezone
+        from decimal import Decimal
+        from ekido_coordinator.models import Job
+        from ekido_coordinator.settlement_service import SettlementService
+
+        job = Job(
+            id="job-settled-1", onchain_id="0x" + "11" * 32,
+            spec={"template": "synthetic-linear/v1"}, spec_hash=T,
+            policy={"floor": 0.8}, policy_hash=V,
+            budget=Decimal("10.000000"), deadline=datetime.now(timezone.utc) + timedelta(hours=1),
+            state="SETTLED",
+        )
+        self.session.add(job)
+        self.session.commit()
+
+        service = SettlementService(self.engine, None, None, 31337, "0x" + "22" * 20, [], 1, None)
+        service._record_job_proof(job.id, {"passed": False, "payees": ["0x" + "a1" * 20], "amounts": ["1000"]})
+        self.assertIsNone(self.session.scalar(select(Proof).where(Proof.job_id == job.id)))
+
+        verdict = {"jobId": job.onchain_id, "passed": True, "payees": ["0x" + "a1" * 20, "0x" + "b2" * 20], "amounts": ["6300", "0"], "refund": "3700"}
+        service._record_job_proof(job.id, verdict)
+        service._record_job_proof(job.id, verdict)  # idempotent on repeat
+        saved = self.session.scalars(select(Proof).where(Proof.job_id == job.id)).all()
+        self.assertEqual(len(saved), 1)
+        self.assertEqual((saved[0].terms_hash, saved[0].payouts), (T, {"0x" + "a1" * 20: 6300}))
+        self.assertIsNotNone(saved[0].payouts_salt)
+
+
 if __name__ == "__main__":
     unittest.main()
