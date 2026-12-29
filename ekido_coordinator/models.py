@@ -410,3 +410,18 @@ class DistillationJob(Base):
     spec_sha256: Mapped[str] = mapped_column(String(64))
     seeds_jsonl: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    # Where it runs, and what it has so far (generation.py). `rows_jsonl`, `progress` and `report` hold customer data and go when the job ends.
+    provider_id: Mapped[str | None] = mapped_column(String(36))
+    fencing_token: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    tries: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    refused: Mapped[list | None] = mapped_column(JSON(none_as_null=True))  # devices that failed on it
+    progress: Mapped[str | None] = mapped_column(Text)
+    seeds_done: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    rows_jsonl: Mapped[str | None] = mapped_column(Text)
+    report: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    signer: Mapped[str | None] = mapped_column(String(42))  # the device key that signed the rows; kept, with their hash, once they are accepted
+    rows_sha256: Mapped[str | None] = mapped_column(String(64))
+    checker: Mapped[str | None] = mapped_column(String(42))
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    outcome: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))  # how it ended, until the Platform has taken it
+    moved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
