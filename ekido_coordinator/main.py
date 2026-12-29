@@ -183,6 +183,15 @@ class ClaimTaskRequest(StrictModel):
     address: str
 
 
+class GenerationCheckRequest(StrictModel):
+    address: str
+    job_id: str = Field(min_length=1, max_length=64)
+    fencing_token: int = Field(strict=True, ge=1)
+    rows_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    passed: bool = Field(strict=True)
+    reasons: list[str] = Field(default_factory=list, max_length=40)
+
+
 class VerifierRefusalRequest(StrictModel):
     job_id: str = Field(min_length=1, max_length=128)
     kind: Literal["verdict", "evaluation"]
@@ -443,6 +452,13 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
 
         anchor_batcher = Batcher(engine, Web3AnchorClient(settings.rpc_url, settings.anchor_address, settings.coordinator_private_key))
 
+    from .generation import Generations
+
+    reports = distillations.PlatformReports(settings.platform_url, settings.platform_internal_token) if settings.platform_url and settings.platform_internal_token else None
+    gateway.generations = Generations(engine, gateway, gateway.orchestrator, reports)
+    if settings.distillation_enabled and reports is None:
+        logging.getLogger(__name__).error("DISTILLATION_ENABLED is on without PLATFORM_URL and PLATFORM_INTERNAL_TOKEN: generation jobs will not start")
+
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         bus.bind_loop(asyncio.get_running_loop())
@@ -489,9 +505,21 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
                     logging.getLogger(__name__).exception("placement sweep failed")
 
         placer = asyncio.create_task(placement_sweeper())
+
+        async def generation_sweeper() -> None:
+            while True:  # also when the setting was switched off again, so that jobs already accepted come to an end
+                await asyncio.sleep(10)
+                try:
+                    await asyncio.to_thread(gateway.generations.sweep)
+                except Exception as exc:
+                    logging.getLogger(__name__).error("generation sweep failed: %s", type(exc).__name__)
+
+        generator = asyncio.create_task(generation_sweeper()) if reports is not None else None
         yield
         monitor.cancel()
         placer.cancel()
+        if generator is not None:
+            generator.cancel()
         if evaluator is not None:
             evaluator.cancel()
         if isinstance(quality, QuorumQuality):
@@ -1187,6 +1215,20 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         except job_keys.KeyRefused as refusal:
             raise HTTPException(status_code=409, detail=f"KEY_REFUSED: {refusal.code}") from None
         return {"ciphertext_b64": base64.b64encode(sealed).decode("ascii")}
+
+    @app.post("/verifier/generations/claim")
+    def claim_generation(body: ClaimTaskRequest, authorization: str | None = Header(default=None)) -> dict[str, Any] | None:
+        """Generated rows that wait for our check (contract distill-gen/v1), with the seeds to compare them with. Null when there are none."""
+        require_verifier_session(body.address, authorization)
+        return gateway.generations.claim_check(body.address)
+
+    @app.post("/verifier/generations")
+    def submit_generation_check(body: GenerationCheckRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        require_verifier_session(body.address, authorization)
+        if not gateway.generations.checked(body.address, body.job_id, body.fencing_token, body.rows_sha256, body.passed, body.reasons):
+            raise HTTPException(status_code=409, detail="this check is not held by this verifier, or was made on other rows")
+        return {"ok": True}
+
     @app.post("/verifier/verdicts/claim")
     def claim_verdict(body: ClaimTaskRequest, authorization: str | None = Header(default=None)) -> dict[str, Any] | None:
         require_verifier_session(body.address, authorization)

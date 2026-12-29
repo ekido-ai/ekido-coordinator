@@ -3,11 +3,9 @@
 **What is here:** accepting a generation request from the Platform (`POST /distillations`), checking the spec and the seeds file against the
 contract, keeping them, and telling the Platform how it ended (rows with the verifier's verdict, or a failure, which refunds the customer).
 
-**What is deliberately not here:** placing the job on a T4-class device, sending it to the agent, taking back the progress file and the
-generated rows, and running the verifier on them. The contract does not define the message between the Coordinator and the device, and the
-device side (ekido-workers) is not merged yet, so inventing it here would only have to be thrown away. Whoever builds it calls
-`finish` or `fail` below. Until then the setting `DISTILLATION_ENABLED` is **off** and the route refuses with 409, so the Platform releases the
-order at once and no customer waits, or pays, for a job that cannot run.
+`generation.py` does what comes between: the device, its progress, and our check. Until a real device has done a whole job the setting
+`DISTILLATION_ENABLED` is **off** and the route refuses with 409, so the Platform releases the order at once and no customer waits, or pays,
+for a job that cannot run.
 
 The seeds are the customer's own text. They are untrusted data (they may hold instructions); nothing here reads them as anything but text,
 they are never logged, and they are dropped once the job has ended.
@@ -34,7 +32,7 @@ from .request_id import forward_request_id
 
 log = logging.getLogger(__name__)
 
-QUEUED, DONE, FAILED = "QUEUED", "DONE", "FAILED"
+QUEUED, RUNNING, CHECKING, DONE, FAILED = "QUEUED", "RUNNING", "CHECKING", "DONE", "FAILED"
 MAX_SEEDS_BYTES = 4_000_000
 
 
@@ -120,16 +118,22 @@ class PlatformReports:
         self._post(f"/internal/distillations/{urllib.request.quote(distillation_id, safe='')}/failed", {"reason": reason[:200]})
 
 
+def _close(row: DistillationJob, state: str) -> None:
+    """The customer's text goes. The device, its key and the hash of accepted rows stay: they say who made what."""
+    row.state = state
+    row.seeds_jsonl = row.progress = row.rows_jsonl = row.report = None
+
+
 def finish(session: Session, job_id: str, *, rows_jsonl: str, passed: bool, reasons: list[str], platform) -> DistillationJob:
     """The device finished and the verifier judged the file: tell the Platform, and only then mark the job done and drop the seeds.
-    If the Platform cannot be told, the job stays QUEUED so the caller can try again (the Platform's route is safe to repeat)."""
+    If the Platform cannot be told, the job stays open so the caller can try again (the Platform's route is safe to repeat)."""
     row = session.get(DistillationJob, job_id)
     if row is None:
         raise Refused(404, "no such generation job")
-    if row.state != QUEUED:
+    if row.state in (DONE, FAILED):
         return row
     platform.generated(row.distillation_id, rows_jsonl if passed else "", passed, reasons)
-    row.state, row.seeds_jsonl = DONE if passed else FAILED, None
+    _close(row, DONE if passed else FAILED)
     session.commit()
     return row
 
@@ -139,9 +143,9 @@ def fail(session: Session, job_id: str, reason: str, *, platform) -> Distillatio
     row = session.get(DistillationJob, job_id)
     if row is None:
         raise Refused(404, "no such generation job")
-    if row.state != QUEUED:
+    if row.state in (DONE, FAILED):
         return row
     platform.failed(row.distillation_id, reason)
-    row.state, row.seeds_jsonl = FAILED, None
+    _close(row, FAILED)
     session.commit()
     return row

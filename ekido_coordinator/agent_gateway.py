@@ -21,6 +21,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ekido_core import distill_contract
 from ekido_core.compiler import ProbeResult
 from ekido_core.job_states import JobState
 from ekido_core.signing import recover_document_signer, verify_document
@@ -72,6 +73,8 @@ class Connection:
     # Hashes this device may fetch besides its job's dataset: the checkpoint its run starts from, and the data of probes under way.
     run_files: frozenset[str] = frozenset()
     probe_files: list[str] = field(default_factory=list)
+    generating: bool = False  # job_id is a generation job (generation.py), not a training job
+    workloads: frozenset[str] = frozenset()  # what it says it can do besides training
 
 
 def _digest(entry: object) -> str | None:
@@ -90,11 +93,16 @@ class AgentGateway:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.orchestrator: Orchestrator = orchestrator_factory(self)
         self._pending_probes: dict[str, concurrent.futures.Future] = {}
+        self.generations = None  # A generation.Generations, set by the app.
 
     # ------------------------------------------------- AgentLink (blocking)
 
     def is_connected(self, provider_id: str) -> bool:
         return provider_id in self.connections
+
+    def offers(self, provider_id: str, template: str) -> bool:
+        connection = self.connections.get(provider_id)
+        return connection is not None and template in connection.workloads
 
     def has_run(self, provider_id: str, job_id: str, fencing_token: int) -> bool:
         connection = self.connections.get(provider_id)
@@ -145,6 +153,7 @@ class AgentGateway:
             if other is not connection and other.job_id == config["job_id"]:
                 other.job_id = None
         connection.job_id, connection.fencing_token, connection.last_step, connection.attempt = config["job_id"], config["fencing_token"], None, config.get("attempt")
+        connection.generating = config["spec"].get("template") == distill_contract.TEMPLATE
         files = (config.get("resume_manifest") or {}).get("files") or {}
         connection.run_files = frozenset(digest for digest in map(_digest, files.values()) if digest)
         self._send_blocking(provider_id, "cmd.start_run", {"config": config}, job_id=config["job_id"], fencing_token=config["fencing_token"])
@@ -247,12 +256,14 @@ class AgentGateway:
             connection = Connection(provider_id, worker_key, websocket, token, last_seq=hello.get("seq", 0))
             payload = hello.get("payload") or {}
             connection.said_running = "running" in payload
+            if isinstance(payload.get("workloads"), list):
+                connection.workloads = frozenset(w for w in payload["workloads"][:20] if isinstance(w, str))
             if isinstance(payload.get("running"), dict):
                 connection.running = (payload["running"].get("job_id"), payload["running"].get("fencing_token"))
             if previous is not None:
                 # A reconnecting agent keeps the record of what it was running.
                 connection.job_id, connection.fencing_token, connection.last_step, connection.attempt = previous.job_id, previous.fencing_token, previous.last_step, previous.attempt
-                connection.run_files = previous.run_files
+                connection.run_files, connection.generating = previous.run_files, previous.generating
                 self.upload_tokens.pop(previous.token, None)
             self.connections[provider_id] = connection
             self.upload_tokens[token] = provider_id
@@ -281,6 +292,9 @@ class AgentGateway:
             return
         job_id, token, step, provider = connection.job_id, connection.fencing_token, connection.last_step, connection.provider_id
         connection.job_id = None
+        if connection.generating:
+            asyncio.get_running_loop().run_in_executor(None, copy_context().run, self.generations.on_lost, job_id, token, cause)
+            return
         asyncio.get_running_loop().run_in_executor(
             None, copy_context().run, lambda: self.orchestrator.on_failure(job_id, provider_id=provider, cause=cause, last_step=step, fencing_token=token)
         )
@@ -327,6 +341,11 @@ class AgentGateway:
         loop = asyncio.get_running_loop()
         try:
             if not self._is_current(job_id, token):
+                if self.generations is not None and self.generations.owns(job_id):
+                    if kind == "run.exited" and connection.job_id == job_id:
+                        connection.job_id = None
+                    await loop.run_in_executor(None, copy_context().run, self.generations.on_message, connection.provider_id, connection.worker_key, kind, payload, job_id, token)
+                    return
                 raise StaleFencingToken(token, -1)
             with Session(self.engine) as session:
                 owner = session.scalar(select(JobAssignment.provider_id).where(JobAssignment.job_id == job_id, JobAssignment.fencing_token == token))
@@ -382,7 +401,7 @@ class AgentGateway:
         )
 
     def _forward_telemetry(self, connection: Connection, payload: dict) -> None:
-        if connection.job_id:
+        if connection.job_id and not connection.generating:
             data = {k: payload.get(k) for k in ("util_pct", "mem_used_mib", "temp_c", "power_w", "source")}
             self.orchestrator.emit_live("telemetry.sample", connection.job_id, dict(data, provider_id=connection.provider_id))
 

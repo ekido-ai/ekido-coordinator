@@ -24,7 +24,7 @@ from ekido_core.job_states import JobState
 
 from . import jobs as job_service
 from .events import EventBus, record_event
-from .models import AdaptationManifest, Checkpoint, DashboardEventRow, GpuHardware, Job, JobAssignment, JobKey, Provider, ProviderReputation, RecoveryEvent, TrainingRun, Wallet
+from .models import AdaptationManifest, Checkpoint, DashboardEventRow, DistillationJob, GpuHardware, Job, JobAssignment, JobKey, Provider, ProviderReputation, RecoveryEvent, TrainingRun, Wallet
 from .quality_service import EvaluationStopped, reports_for
 from .scheduler import Candidate, Requirements, rank
 
@@ -150,7 +150,8 @@ class Orchestrator:
             held = {provider_id for provider_id, holder in self._held.items() if holder != job_id}
         rows = session.scalars(select(JobAssignment.provider_id).join(Job, Job.id == JobAssignment.job_id).where(
             JobAssignment.fencing_token == Job.fencing_token, Job.state.in_(DEVICE_STATES), Job.id != job_id))
-        return held | set(rows)
+        generating = session.scalars(select(DistillationJob.provider_id).where(DistillationJob.state == "RUNNING", DistillationJob.job_id != job_id))
+        return held | set(rows) | set(generating)
 
     def hold(self, session: Session, provider_id: str, job_id: str) -> bool:
         """Keeps the device for this job until `release`. False when another job got it first."""
