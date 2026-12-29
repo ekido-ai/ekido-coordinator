@@ -6,7 +6,9 @@ updates:
       interval: weekly
     cooldown: # wait a week before offering a new version; security fixes are not delayed
       default-days: 7
-    open-pull-requests-limit: 5
+    # These pins copy the live server's list (ekido-infra, server/requirements.txt), and one package alone breaks its
+    # partners. New versions are offered there, all together. Security fixes still open a PR here.
+    open-pull-requests-limit: 0
   - package-ecosystem: github-actions
     directory: /
     schedule:
