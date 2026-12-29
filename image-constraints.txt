@@ -77,7 +77,7 @@ fpdf2==2.9.0
 fonttools==4.69.1
 pillow==13.0.0
 redis==6.4.0
-transformers==5.23.0
+transformers==5.25.0
 peft==0.22.0
 accelerate==1.16.0
 tokenizers==0.23.3
