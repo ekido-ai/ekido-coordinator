@@ -28,6 +28,7 @@ flowchart LR
   coord --> contracts[ekido-contracts]
   coord --> core[ekido-core]
   inference[ekido-inference] --> platform
+  platform -.-> devices[ekido-devices]
   infra[ekido-infra] -.-> coord
   style coord fill:#FE5000,stroke:#131E29,color:#FFFFFF
 ```
@@ -39,6 +40,7 @@ flowchart LR
 | [ekido-platform](https://github.com/ekido-ai/ekido-platform) | Accounts, teams, API keys, quotes, and test-mode payments (Python) |
 | [ekido-workers](https://github.com/ekido-ai/ekido-workers) | Provider agent, training runtime, verifier, and provider kit (Python) |
 | [ekido-inference](https://github.com/ekido-ai/ekido-inference) | Model serving gateway (Rust) |
+| [ekido-devices](https://github.com/ekido-ai/ekido-devices) | Small pieces of AI work on phones, and the Windows app; early stage (Rust, Kotlin) |
 | [ekido-web](https://github.com/ekido-ai/ekido-web) | Web app and in-browser PII remover (TypeScript, Rust/Wasm) |
 | [ekido-infra](https://github.com/ekido-ai/ekido-infra) | Deployment configs, end-to-end tests, and operations runbook |
 | [.github](https://github.com/ekido-ai/.github) | Organisation profile |
