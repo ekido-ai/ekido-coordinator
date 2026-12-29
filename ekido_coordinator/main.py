@@ -19,7 +19,8 @@ from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -33,13 +34,14 @@ from sqlalchemy.pool import StaticPool
 
 from ekido_core.canonical import document_hash
 from ekido_core.job_spec import policy_problems, spec_problems
+from ekido_core.merkle import MerkleError
 from ekido_core.job_states import IllegalTransition, JobState
 from ekido_core.payout_terms import validate_terms
 from ekido_core.protocol_fee import fee_amount, fee_terms, provider_budget
 from ekido_core.provider_meta import metadata_hash, provider_metadata
 from ekido_core.signing import verify_document
 
-from . import distillations, job_keys
+from . import distillations, job_keys, proof_batcher
 from . import jobs as job_service
 from .agent_gateway import AgentGateway
 from .api_guard import ApiGuard
@@ -50,7 +52,7 @@ from .trusted_proxies import Networks, parse_proxies, proxy_client
 from .artifacts import ArtifactError, ArtifactStore, S3Blobs, UploadBudget, UploadBudgetExceeded
 from .model_bundle import ModelResponse, write_bundle
 from .events import EventBus, events_after, record_event, replay
-from .models import Base, Checkpoint, FaultInjection, GpuHardware, IdempotencyRecord, Job, JobBinding, Provider, ProviderKey, QualityDecision, RecoveryEvent, Settlement, Wallet
+from .models import Base, Checkpoint, FaultInjection, GpuHardware, IdempotencyRecord, Job, JobBinding, Proof, Provider, ProviderKey, QualityDecision, RecoveryEvent, Settlement, Wallet
 from .rails import FIAT, chain_only, fiat_creation_problem, fiat_rail_enabled, is_fiat, still_paid
 from .orchestrator import Orchestrator, QualityLink
 from .quality_service import QuorumQuality, SavedReports
@@ -132,6 +134,13 @@ class DistillationRequest(StrictModel):
     distillation_id: str = Field(min_length=1, max_length=64)
     spec: dict[str, Any]
     seeds_jsonl: str = Field(min_length=1, max_length=4_000_000)
+
+
+class BulkProofRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    terms_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    verdict_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    milli_paise: dict[UUID, Annotated[int, Field(gt=0, strict=True)]] = Field(min_length=1, max_length=5000)
 
 
 class CreateJobRequest(StrictModel):
@@ -646,6 +655,32 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         except distillations.Refused as exc:
             raise HTTPException(status_code=exc.status, detail=exc.detail) from None
         return {"job_id": row.job_id}
+
+    def bulk_proof(session: Session, run_id: str) -> dict[str, Any]:
+        """What the run's customer may see: hashes only, never who did the work."""
+        return proof_batcher.proof_for_job(session, run_id) or {"batch": {"status": "WAITING"}}
+
+    @app.put("/bulk-proofs/{run_id}")
+    def add_bulk_proof(run_id: UUID, body: BulkProofRequest, session: Session = Depends(get_session)) -> dict[str, Any]:
+        """The Platform hands over a finished bulk run's hashes (ekido-devices, docs/api/internal-v1.md); they go on the chain in the next
+        batch, with the jobs' proofs. Safe to send twice; different hashes for the same run are refused. The operator API, like /jobs."""
+        if session.get(Job, str(run_id)) is not None:
+            raise HTTPException(status_code=409, detail="this ID belongs to a job")
+        # Named so that nobody reads these amounts as the whole paise of a job's split.
+        payouts = {f"device-milli-paise:{device}": amount for device, amount in body.milli_paise.items()}
+        try:
+            proof_batcher.record_proof(session, job_id=str(run_id), terms_hash=body.terms_hash, verdict_hash=body.verdict_hash, payouts=payouts)
+        except proof_batcher.ProofError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except MerkleError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return bulk_proof(session, str(run_id))
+
+    @app.get("/bulk-proofs/{run_id}")
+    def read_bulk_proof(run_id: UUID, session: Session = Depends(get_session)) -> dict[str, Any]:
+        if session.get(Job, str(run_id)) is not None or session.scalar(select(Proof.id).where(Proof.job_id == str(run_id))) is None:
+            raise HTTPException(status_code=404, detail="no such run")
+        return bulk_proof(session, str(run_id))
 
     @app.post("/jobs", status_code=201)
     def create_job(body: CreateJobRequest, session: Session = Depends(get_session), idempotency_key: str | None = Header(default=None)) -> Any:
