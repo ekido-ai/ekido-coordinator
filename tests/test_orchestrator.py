@@ -18,7 +18,7 @@ from ekido_core.canonical import document_hash
 from ekido_coordinator import jobs
 from ekido_coordinator.events import EventBus, events_after
 from ekido_coordinator.models import JobTransition, AdaptationManifest, Base, Checkpoint, GpuHardware, Job, JobAssignment, Provider, ProviderReputation, RecoveryEvent, Wallet
-from ekido_coordinator.orchestrator import MAX_ATTEMPTS, Orchestrator
+from ekido_coordinator.orchestrator import MAX_ATTEMPTS, MAX_FINAL_EVALUATIONS, Orchestrator
 
 SPEC = {"template": "synthetic-linear/v1", "logical_batch_size": 32, "total_logical_steps": 300, "seed": 1}
 POLICY = {"metric": "accuracy"}
@@ -825,24 +825,58 @@ class QualityGuard(Fixture):
             reasons = [t.reason for t in s.scalars(select(JobTransition).where(JobTransition.job_id == self.job_id))]
         self.assertIn("The final model failed evaluation 2 times; stopping instead of retraining again", reasons)
 
-    def test_failed_final_recipe_quality_starts_refund_instead_of_retry(self):
+    def _below_the_bar(self, note):
+        """The current device finishes with a model the verifiers score below the recipe's bar."""
+        final = self.checkpoint(300, self.A, note=note)
+        self.quality.answers[final.manifest_hash] = "FAIL"
+        self.quality.decided_reports[(self.job_id, final.manifest_hash)] = [
+            {'job_id': self.job_id, 'checkpoint_hash': final.manifest_hash, 'is_final': True,
+             'verdict': 'FAIL', 'reasons': ['BASE_MODEL_NOT_BEATEN']}]
+        return final, self.orch.on_run_finished(self.job_id, self.job().fencing_token)
+
+    def _recipe_job(self):
         self.started_job()
         with Session(self.engine) as s:
             job = s.get(Job, self.job_id)
             job.spec = {**job.spec, "template": "llm-lora/v1"}
+            s.get(Provider, self.c).capacity_mib = 1500  # so that a second and a third device can take the job
             s.commit()
-        final = self.checkpoint(300, self.A)
-        self.quality.answers[final.manifest_hash] = "FAIL"
-        self.quality.decided_reports = {(self.job_id, final.manifest_hash): [
-            {'job_id': self.job_id, 'checkpoint_hash': final.manifest_hash, 'is_final': True,
-             'verdict': 'FAIL', 'reasons': ['BASE_MODEL_NOT_BEATEN']}]}
+        self.quality.decided_reports = {}
         self.orch.on_job_finished = mock.Mock()
+
+    def test_a_model_below_the_bar_is_retried_before_the_refund(self):
+        self._recipe_job()
+        for n in range(1, MAX_FINAL_EVALUATIONS):
+            starts_before = len(self.net.started)
+            _, state = self._below_the_bar(f"try {n}")
+            self.assertNotEqual(state, "FAILED")
+            self.assertGreater(len(self.net.started), starts_before)
+            self.orch.on_job_finished.assert_not_called()  # no refund while a retry is left
+            self.orch.on_run_started(self.job_id, self.job().fencing_token)
         starts_before = len(self.net.started)
-        self.assertEqual(self.orch.on_run_finished(self.job_id, 1), "FAILED")
+        last, state = self._below_the_bar("last try")
+        self.assertEqual(state, "FAILED")
         self.assertEqual(len(self.net.started), starts_before)
         self.orch.on_job_finished.assert_called_once_with(self.job_id)
         with Session(self.engine) as s:
-            self.assertEqual(s.get(Checkpoint, final.id).state, "REJECTED")
+            self.assertEqual(s.get(Checkpoint, last.id).state, "REJECTED")
+            self.assertEqual([r.rejected_candidates for r in s.scalars(select(ProviderReputation)) if r.rejected_candidates], [])
+        self.assertEqual({e["data"]["reason"] for e in self.events("checkpoint.rejected")}, {"BASE_MODEL_NOT_BEATEN"})
+
+    def test_a_retry_that_passes_completes_the_job(self):
+        self._recipe_job()
+        self._below_the_bar("first try")
+        self.orch.on_run_started(self.job_id, self.job().fencing_token)
+        self.checkpoint(300, self.A, note="second try")
+        self.assertEqual(self.orch.on_run_finished(self.job_id, self.job().fencing_token), "COMPLETED")
+        self.orch.on_job_finished.assert_called_once_with(self.job_id)
+
+    def test_a_model_below_the_bar_is_refunded_at_once_when_no_other_device_can_retry(self):
+        self._recipe_job()
+        self.net.connected = {self.a}
+        _, state = self._below_the_bar("only try")
+        self.assertEqual(state, "FAILED")
+        self.orch.on_job_finished.assert_called_once_with(self.job_id)
 
     def test_invalid_final_recipe_checkpoint_still_uses_recovery(self):
         self.started_job()

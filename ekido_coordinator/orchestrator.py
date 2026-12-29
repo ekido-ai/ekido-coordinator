@@ -35,8 +35,8 @@ DEFAULT_PROBATION_STEPS = 50
 DEVICE_STATES = (JobState.ASSIGNED, JobState.RUNNING, JobState.RECOVERING)
 
 
-# How many times a job's final checkpoint may fail evaluation (for reasons other than the recipe's quality bar) before
-# the job is stopped rather than retrained. Recipe-quality failures refund straight away and don't count here.
+# How many times a job's final checkpoint may fail evaluation before the job is stopped, and the customer refunded, rather
+# than retrained. A model below the recipe's quality bar counts too (ekido-ai/ekido-internal#182): a refund waits for the retries.
 MAX_FINAL_EVALUATIONS = 3
 MIN_FAILED_ASKINGS = 3  # askings without a quorum before a job past its deadline counts as stuck
 
@@ -570,8 +570,8 @@ class Orchestrator:
                     log.info("could not reach provider %s to stop its run", old.provider_id)
             return self._recover(session, job, record, old_provider, old_exec, last_step)
 
-    def on_candidate_rejected(self, job_id: str, checkpoint_hash: str, provider_id: str | None, reasons: list[str]) -> str:
-        """The Quality Guard refused a checkpoint: no pay for that segment, then roll back."""
+    def on_candidate_rejected(self, job_id: str, checkpoint_hash: str, provider_id: str | None, reasons: list[str], *, blame: bool = True) -> str:
+        """The Quality Guard refused a checkpoint: no pay for that segment, then roll back. `blame` counts it against the device."""
         with Session(self.engine) as session:
             job = session.get(Job, job_id)
             checkpoint = session.scalar(select(Checkpoint).where(Checkpoint.job_id == job.id, Checkpoint.manifest_hash == checkpoint_hash))
@@ -590,7 +590,7 @@ class Orchestrator:
             if old is not None:
                 old.state = "REJECTED"
             target_provider = provider_id or (old.provider_id if old else None)
-            if target_provider:
+            if target_provider and blame:
                 reputation = session.scalar(select(ProviderReputation).where(ProviderReputation.provider_id == target_provider))
                 if reputation is None:
                     reputation = ProviderReputation(provider_id=target_provider)
@@ -755,31 +755,27 @@ class Orchestrator:
                                           and isinstance(r.get('reasons'), list)
                                           and all(isinstance(reason, str) for reason in r['reasons'])
                                           and bool(quality_reasons.intersection(r['reasons'])) for r in reports))
-                if not recipe_failure:
-                    # A final checkpoint that keeps failing for a non-recipe reason (or with split verdicts) would
-                    # otherwise retrain and fail again until the deadline. After MAX_FINAL_EVALUATIONS, stop.
-                    total = job.spec.get("total_logical_steps")
-                    earlier = session.scalar(select(func.count()).select_from(Checkpoint).where(
-                        Checkpoint.job_id == job.id, Checkpoint.state == "REJECTED", Checkpoint.logical_step == total,
-                        Checkpoint.manifest_hash != checkpoint_hash)) or 0
-                    if earlier + 1 >= MAX_FINAL_EVALUATIONS:
-                        checkpoint = session.scalar(select(Checkpoint).where(Checkpoint.job_id == job.id, Checkpoint.manifest_hash == checkpoint_hash))
-                        if checkpoint is not None:
-                            checkpoint.state = "REJECTED"
-                            self._emit(session, "checkpoint.rejected", job.id, {"checkpoint_hash": checkpoint_hash, "step": checkpoint.logical_step,
-                                                                                "signer": checkpoint.signer, "reason": ", ".join(reasons or ["FINAL_EVALUATION_FAILED"])})
-                        state = self._abort(session, job, f"The final model failed evaluation {earlier + 1} times; stopping instead of retraining again")
-                        session.commit()
-                        return state
+                if recipe_failure:
+                    reasons = sorted({reason for r in reports for reason in r['reasons']})
+                reasons = reasons or ["FINAL_EVALUATION_FAILED"]
+                # A final checkpoint that keeps failing would otherwise retrain and fail again until the deadline. After
+                # MAX_FINAL_EVALUATIONS, stop: only then does the job fail and the refund start.
+                total = job.spec.get("total_logical_steps")
+                earlier = session.scalar(select(func.count()).select_from(Checkpoint).where(
+                    Checkpoint.job_id == job.id, Checkpoint.state == "REJECTED", Checkpoint.logical_step == total,
+                    Checkpoint.manifest_hash != checkpoint_hash)) or 0
+                if earlier + 1 >= MAX_FINAL_EVALUATIONS:
+                    checkpoint = session.scalar(select(Checkpoint).where(Checkpoint.job_id == job.id, Checkpoint.manifest_hash == checkpoint_hash))
+                    if checkpoint is not None:
+                        checkpoint.state = "REJECTED"
+                        self._emit(session, "checkpoint.rejected", job.id, {"checkpoint_hash": checkpoint_hash, "step": checkpoint.logical_step,
+                                                                            "signer": checkpoint.signer, "reason": ", ".join(reasons)})
+                    state = self._abort(session, job, f"The final model failed evaluation {earlier + 1} times; stopping instead of retraining again")
                     session.commit()
-                    return self.on_candidate_rejected(job_id, checkpoint_hash, None, reasons or ["FINAL_EVALUATION_FAILED"])
-                checkpoint = session.scalar(select(Checkpoint).where(Checkpoint.job_id == job.id, Checkpoint.manifest_hash == checkpoint_hash))
-                if checkpoint is None:
-                    raise ValueError(f"unknown checkpoint {checkpoint_hash}")
-                checkpoint.state = "REJECTED"
-                failed_reasons = sorted({reason for r in reports for reason in r['reasons']})
-                self._emit(session, "checkpoint.rejected", job.id, {"checkpoint_hash": checkpoint_hash, "step": checkpoint.logical_step, "signer": checkpoint.signer, "reason": ", ".join(failed_reasons)})
-                self._move(session, job, JobState.FAILED, "Final recipe quality check failed; full refund due")
+                    return state
+                session.commit()
+                # A model below the bar says nothing bad about the device that trained it, so its reputation is left alone.
+                return self.on_candidate_rejected(job_id, checkpoint_hash, None, reasons, blame=not recipe_failure)
             else:
                 checkpoint = session.scalar(select(Checkpoint).where(Checkpoint.job_id == job.id, Checkpoint.manifest_hash == checkpoint_hash))
                 checkpoint.state = "ACCEPTED"
