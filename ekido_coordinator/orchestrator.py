@@ -82,6 +82,7 @@ class Orchestrator:
         self._reported_stuck: set[str] = set()  # stuck jobs already named to the operator since the last restart
         self._placing: set[str] = set()  # jobs whose first placement is running right now (probes take a while)
         self._placing_lock = threading.Lock()
+        self._held: dict[str, str] = {}  # provider -> the job it was just chosen for, until the database says so
         self._seen_online: dict[str, set[str]] = {}  # waiting job -> providers that were connected at the last look
         self._interrupted: dict[str, tuple[int, str]] = {}
         self.may_retry = None  # Called with a job ID before a waiting job is started later. False: nobody is paying for it now.
@@ -143,6 +144,32 @@ class Orchestrator:
             )
         return result
 
+    def busy(self, session: Session, job_id: str | None = None) -> set[str]:
+        """Devices at work on another job. A device runs one thing: starting a second job there stops the first customer's run."""
+        with self._placing_lock:
+            held = {provider_id for provider_id, holder in self._held.items() if holder != job_id}
+        rows = session.scalars(select(JobAssignment.provider_id).join(Job, Job.id == JobAssignment.job_id).where(
+            JobAssignment.fencing_token == Job.fencing_token, Job.state.in_(DEVICE_STATES), Job.id != job_id))
+        return held | set(rows)
+
+    def hold(self, session: Session, provider_id: str, job_id: str) -> bool:
+        """Keeps the device for this job until `release`. False when another job got it first."""
+        with self._placing_lock:
+            if self._held.setdefault(provider_id, job_id) != job_id:
+                return False
+        if provider_id not in self.busy(session, job_id):
+            return True
+        self.release(job_id)
+        return False
+
+    def release(self, job_id: str) -> None:
+        with self._placing_lock:
+            self._held = {provider_id: holder for provider_id, holder in self._held.items() if holder != job_id}
+
+    @staticmethod
+    def _busy_decision(target: Target) -> Decision:
+        return Decision(target.provider_id, approved=False, capacity_mib=target.capacity_mib, code="BUSY", reason="Running another job")
+
     def _excluded(self, session: Session, job: Job) -> set[str]:
         """Providers that already failed or were rejected on this job don't get it again."""
         rows = session.scalars(select(JobAssignment).where(JobAssignment.job_id == job.id, JobAssignment.state.in_(("FAILED", "REJECTED"))))
@@ -192,9 +219,10 @@ class Orchestrator:
         with Session(self.engine) as session:
             targets = self._targets(session, set())
             names = {provider.id: provider.name for provider, _ in targets}
+            busy = self.busy(session)
         for _, target in targets:
             self._qualified.pop(self._qualification_key(target, spec), None)
-            decision = self._compile(spec, target, spec["logical_batch_size"], 1, float("inf"))
+            decision = self._busy_decision(target) if target.provider_id in busy else self._compile(spec, target, spec["logical_batch_size"], 1, float("inf"))
             results.append(
                 {
                     "provider_id": target.provider_id,
@@ -216,7 +244,7 @@ class Orchestrator:
             self._qualified.pop(key, None)
 
     def _choose_placement(self, session: Session, job: Job, start_step: int) -> tuple[Placement | None, list[Decision]]:
-        """Compile for every candidate, then rank the ones a real probe approved."""
+        """Compile for every candidate, then rank the ones a real probe approved. The chosen device is held: the caller releases it."""
         remaining = job.spec["total_logical_steps"] - start_step
         seconds = self._seconds_left(job)
         batch = job.spec["logical_batch_size"]
@@ -229,6 +257,7 @@ class Orchestrator:
         from_exec = previous.exec_config if previous else None
         agreed = {term["provider_id"]: term for term in job.spec["provider_terms"]} if "provider_terms" in job.spec else None
 
+        busy = self.busy(session, job.id)
         for provider, target in self._targets(session, self._excluded(session, job)):
             if agreed is not None:
                 term = agreed.get(provider.id)
@@ -236,7 +265,7 @@ class Orchestrator:
                 if term is None or wallet is None or wallet.address.lower() != term["wallet"].lower() or Decimal(provider.price_per_step) != Decimal(str(term["price_per_step"])):
                     continue
             targets_by_id[provider.id] = target
-            decision = self._compile(job.spec, target, batch, remaining, seconds)
+            decision = self._busy_decision(target) if provider.id in busy else self._compile(job.spec, target, batch, remaining, seconds)
             self._emit(
                 session,
                 "compile.decision",
@@ -284,12 +313,16 @@ class Orchestrator:
         allow_cpu = job.spec.get("template") == "synthetic-linear/v1"
         for item in ranked:
             decision = approved[item.provider_id]
+            if not self.hold(session, item.provider_id, job.id):  # the probes take a while: another job got it meanwhile
+                rejected.append(self._busy_decision(targets_by_id[item.provider_id]))
+                continue
             if not decision.needs_fresh_probe:
                 return Placement(decision.provider_id, decision.exec_config, decision), rejected
             target = targets_by_id[item.provider_id]
             fresh = verify_config(target, decision.exec_config, probe, remaining_steps=remaining, seconds_to_deadline=seconds, allow_cpu=allow_cpu)
             if fresh.approved:
                 return Placement(fresh.provider_id, fresh.exec_config, fresh), rejected
+            self.release(job.id)
             # What was measured earlier no longer holds. Forget it, so the next job searches again.
             self._qualified.pop(self._qualification_key(target, job.spec), None)
             self._emit(session, "compile.decision", job.id, {"provider_id": item.provider_id, "decision": "REJECTED", "code": fresh.code, "reason": fresh.reason, "exec": None, "manifest_hash": None, "attempt": job.attempt, "from_exec": from_exec, "capacity_mib": target.capacity_mib, "peak_mem_mib": None, "steps_per_s": None})
@@ -399,7 +432,8 @@ class Orchestrator:
                 DashboardEventRow.event["data"]["rule"].as_string() == "NO_PROVIDER").exists()
             waiting = [job.id for job in session.execute(select(Job.id, Job.deadline).where(Job.state == JobState.OPEN.value, warning))
                        if self._seconds_left(job) > 0]
-        online = {provider for provider in providers if self.agents.is_connected(provider)}
+            busy = self.busy(session)
+        online = {provider for provider in providers if self.agents.is_connected(provider)} - busy  # one that got free counts as new
         self._seen_online = {job_id: seen for job_id, seen in self._seen_online.items() if job_id in waiting}
         placed = []
         for job_id in waiting:
@@ -428,6 +462,7 @@ class Orchestrator:
         try:
             return self._place_first(job_id)
         finally:
+            self.release(job_id)
             with self._placing_lock:
                 self._placing.discard(job_id)
 
@@ -849,6 +884,13 @@ class Orchestrator:
             log.exception("settlement couldn't start for job %s", job_id)
 
     def _recover(self, session: Session, job: Job, record: RecoveryEvent, old_provider: str | None, old_exec: dict | None, last_step: int | None) -> str:
+        job_id = job.id
+        try:
+            return self._resume_elsewhere(session, job, record, old_provider, old_exec, last_step)
+        finally:
+            self.release(job_id)
+
+    def _resume_elsewhere(self, session: Session, job: Job, record: RecoveryEvent, old_provider: str | None, old_exec: dict | None, last_step: int | None) -> str:
         if job.attempt > MAX_ATTEMPTS:
             return self._abort(session, job, f"Gave up after {MAX_ATTEMPTS} attempts")
 
