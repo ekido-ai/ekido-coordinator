@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import time
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -387,6 +388,21 @@ class RealContractTests(Base):
         self.assertEqual(self.batcher.run_once().onchain_id, 1)
         self.assertTrue(verify_on_chain(self.session, client, "job-0000"))
         self.assertTrue(verify_on_chain(self.session, client, "job-0009"))
+
+
+class SharedWalletTests(unittest.TestCase):
+    def test_settlements_and_anchors_of_one_wallet_wait_for_each_other(self):
+        from ekido_coordinator.chain import EscrowClient
+
+        with tempfile.TemporaryDirectory() as folder:
+            abi = Path(folder) / "Any.json"
+            abi.write_text('{"abi": []}', encoding="utf-8")
+            address, key = "0x" + "11" * 20, "0x" + "01" * 32
+            escrow = EscrowClient("http://127.0.0.1:1", address, key, artifact=abi)
+            anchor = proof_batcher.Web3AnchorClient("http://127.0.0.1:1", address, key, artifact=abi)
+            other = proof_batcher.Web3AnchorClient("http://127.0.0.1:1", address, "0x" + "02" * 32, artifact=abi)
+        self.assertIs(escrow._lock, anchor._lock)
+        self.assertIsNot(anchor._lock, other._lock)
 
 
 class SettlementHookTests(Base):

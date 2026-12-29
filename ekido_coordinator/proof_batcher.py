@@ -14,7 +14,7 @@
 5. `proof_for_job` gives a customer their record, place and audit path; `verify_on_chain` checks it against the contract.
 
 The contract holds no money and only this coordinator's address may write to it. It is deployed only after Piyush's "haan".
-Nothing here calls `record_proof` from settlement yet: that wiring is one line in the code that finishes a paid job.
+Settlement records the proof of a passed job paid on-chain. Jobs paid in rupees do not get one yet.
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import threading
 from pathlib import Path
 from typing import Protocol
 
@@ -33,6 +32,7 @@ from sqlalchemy.orm import Session
 from web3 import Web3
 
 from ekido_core import proofs as core_proofs
+from .chain import sender_lock
 from .models import Proof, ProofBatch
 
 log = logging.getLogger(__name__)
@@ -67,7 +67,7 @@ class Web3AnchorClient:
         self.contract = self.w3.eth.contract(address=Web3.to_checksum_address(anchor_address), abi=abi)
         self.account = Account.from_key(private_key)
         self.timeout = timeout
-        self._lock = threading.Lock()  # One sender at a time, so nonces can't collide.
+        self._lock = sender_lock(self.account.address)  # shared with the escrow client: settlements use the same wallet
 
     def is_anchored(self, root: bytes) -> tuple[bool, int]:
         found, batch_id = self.contract.functions.isAnchored(root).call()
