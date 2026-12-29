@@ -15,6 +15,7 @@
 
 The contract holds no money and only this coordinator's address may write to it. It is deployed only after Piyush's "haan".
 Settlement records the proof of a passed job paid on-chain. Jobs paid in rupees do not get one yet.
+A finished bulk run on phones gets one through `PUT /bulk-proofs/{run_id}`; its `job_id` is the run's ID.
 """
 
 from __future__ import annotations
