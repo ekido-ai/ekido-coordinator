@@ -98,6 +98,7 @@ class ApiGuard:
         if refusal is None:
             await self.app(scope, receive, send)
         elif refusal == "PUBLIC":
+            scope["public_reader"] = True  # someone we don't know: GET /jobs leaves rupee jobs out for them
             await anyio.to_thread.run_sync(self.redactor.refresh)
             await self.app(scope, receive, self._redacting(scope, send))
         elif scope["type"] == "websocket":

@@ -8,6 +8,7 @@ import copy
 import unittest
 from decimal import Decimal
 
+from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from ekido_coordinator import jobs
@@ -95,6 +96,18 @@ class Create(WithApp):
         refused = client.post("/jobs", json=BODY)
         self.assertEqual(refused.status_code, 422)
         self.assertIn("protocol_fee", str(refused.json()))
+
+
+class PublicJobs(WithApp):
+    def test_the_public_list_leaves_rupee_jobs_out_but_their_own_page_still_works(self):
+        app, local = self.make(public_read=True, api_token="operator", **PLATFORM)
+        public = TestClient(app, client=("192.0.2.1", 50000))
+        chain = local.post("/jobs", json=BODY).json()["job_id"]
+        fiat = local.post("/jobs", json=rupee()).json()["job_id"]  # the newest, so limit=1 would show it
+        self.assertEqual([j["job_id"] for j in public.get("/jobs?limit=1").json()], [chain])
+        self.assertEqual({j["job_id"] for j in public.get("/jobs", headers={"Authorization": "Bearer operator"}).json()}, {chain, fiat})
+        self.assertEqual({j["job_id"] for j in local.get("/jobs").json()}, {chain, fiat})
+        self.assertEqual(public.get(f"/jobs/{fiat}").status_code, 200)  # the live panel on the customer's page
 
 
 class Activate(WithApp):
