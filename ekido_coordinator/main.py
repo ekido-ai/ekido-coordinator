@@ -706,9 +706,15 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         return response
 
     @app.get("/jobs")
-    def list_jobs(limit: int = 20, session: Session = Depends(get_session)) -> list[dict[str, Any]]:
-        """Newest first, so the dashboard can follow whichever job was started last."""
-        rows = session.scalars(select(Job).order_by(Job.created_at.desc()).limit(max(1, min(limit, 100))))
+    def list_jobs(request: Request, limit: int = 20, session: Session = Depends(get_session)) -> list[dict[str, Any]]:
+        """Newest first, so the dashboard can follow whichever job was started last.
+
+        The public doesn't see rupee jobs here: they are a customer's private order. The customer's own page
+        still reads its job by id."""
+        query = select(Job)
+        if request.scope.get("public_reader"):
+            query = query.where(Job.payment_rail.is_distinct_from(FIAT))  # jobs from before migration 0007 have no rail
+        rows = session.scalars(query.order_by(Job.created_at.desc()).limit(max(1, min(limit, 100))))
         return [{"job_id": j.id, "state": j.state, "total_steps": j.spec.get("total_logical_steps"), "budget_usdc": str(j.budget), "created_at": j.created_at.isoformat()} for j in rows]
 
     @app.get("/jobs/{job_id}")
