@@ -119,7 +119,8 @@ class RateLimitTest(unittest.TestCase):
 
     def test_client_key(self):
         self.assertIsNone(client_key({"client": ("127.0.0.1", 1), "headers": []}))
-        self.assertEqual(client_key({"client": ("127.0.0.1", 1), "headers": [(b"x-forwarded-for", b"1.2.3.4, 10.0.0.1")]}), "1.2.3.4")
+        self.assertEqual(client_key({"client": ("127.0.0.1", 1), "headers": [(b"x-forwarded-for", b"1.2.3.4, 10.0.0.1")]}), "10.0.0.1")
+        self.assertEqual(client_key({"client": ("127.0.0.1", 1), "headers": [(b"x-forwarded-for", b"1.2.3.4"), (b"x-forwarded-for", b"10.0.0.2, ")]}), "10.0.0.2")
         self.assertEqual(client_key({"client": ("5.6.7.8", 1), "headers": [(b"x-forwarded-for", b"9.9.9.9")]}), "5.6.7.8")
 
     def test_memory_stays_bounded(self):

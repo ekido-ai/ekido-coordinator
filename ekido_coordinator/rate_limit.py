@@ -1,8 +1,9 @@
 """Per-client rate limits on every public route: token buckets, one for reads and one for writes.
 
-Behind our Caddy every request arrives from loopback with X-Forwarded-For, so the client is the first forwarded
-address. A loopback request without that header comes from this machine (the operator, the verifiers, the
-monitor) and is not limited. Over the limit, the answer is 429 with Retry-After.
+Behind our Caddy every request arrives from loopback with X-Forwarded-For, so the client is the last forwarded
+address (the one the local proxy appended; anything to its left can be forged by the caller). A loopback request
+without that header comes from this machine (the operator, the verifiers, the monitor) and is not limited. Over
+the limit, the answer is 429 with Retry-After.
 
 State is in memory, which is right for one coordinator. With several coordinators (docs/system-design.md,
 Phase B) the same interface moves to a shared store.
@@ -46,12 +47,14 @@ def client_key(scope: Scope, proxies: Networks = ()) -> str | None:
     """The address to limit, or None for this machine's own traffic."""
     client = scope.get("client")
     host = client[0] if client else None
-    forwarded = next((v.decode("latin-1") for k, v in scope.get("headers", []) if k == b"x-forwarded-for"), None)
+    headers = scope.get("headers", [])
     if _loopback(host):
-        if not forwarded:
+        entries = [part.strip() for key, value in headers if key.lower() == b"x-forwarded-for"
+                   for part in value.decode("latin-1").split(",") if part.strip()]
+        if not entries:
             return None
-        return forwarded.split(",")[0].strip()[:64] or None
-    return proxy_client(host or "unknown", scope.get("headers", []), proxies)
+        return entries[-1][:64]
+    return proxy_client(host or "unknown", headers, proxies)
 
 
 class TokenBuckets:

@@ -21,6 +21,14 @@ class ChainError(RuntimeError):
     pass
 
 
+_sender_locks: dict[str, threading.Lock] = {}
+
+
+def sender_lock(address: str) -> threading.Lock:
+    """One lock per wallet, shared by every client in this process: two transactions prepared at once would take the same nonce."""
+    return _sender_locks.setdefault(address.lower(), threading.Lock())
+
+
 @dataclass(frozen=True)
 class TxResult:
     action: str
@@ -49,7 +57,7 @@ class EscrowClient:
         self.contract = self.w3.eth.contract(address=Web3.to_checksum_address(escrow_address), abi=abi)
         self.account = Account.from_key(private_key)
         self.timeout = timeout
-        self._lock = threading.Lock()  # One sender at a time, so nonces can't collide.
+        self._lock = sender_lock(self.account.address)
 
     def _send(self, action: str, call) -> TxResult:
         with self._lock:

@@ -84,8 +84,9 @@ class JoinAbuseTest(unittest.TestCase):
     def test_behind_the_proxy_each_forwarded_address_has_its_own_limit(self):
         proxy = TestClient(self.app, **LOCAL)
         for n in range(5):
-            self.assertEqual(self.join_as(n, proxy, headers={"X-Forwarded-For": "203.0.113.7"}).status_code, 201)
-        self.assertEqual(self.join_as(5, proxy, headers={"X-Forwarded-For": "203.0.113.7"}).json()["error"], "TOO_MANY_PROVIDERS")
+            # Spoofing a different leftmost entry must not bypass the proxy-appended address.
+            self.assertEqual(self.join_as(n, proxy, headers={"X-Forwarded-For": f"10.0.0.{n}, 203.0.113.7"}).status_code, 201)
+        self.assertEqual(self.join_as(5, proxy, headers={"X-Forwarded-For": "10.0.0.99, 203.0.113.7"}).json()["error"], "TOO_MANY_PROVIDERS")
         self.assertEqual(self.join_as(6, proxy, headers={"X-Forwarded-For": "198.51.100.9"}).status_code, 201)
 
     def test_a_remote_caller_cannot_forge_its_address(self):
