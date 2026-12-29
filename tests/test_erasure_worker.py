@@ -160,6 +160,15 @@ class Files(Base):
         self.assertEqual(self.worker(last).run_once()["done"], 1)
         self.assertFalse(path.exists() or model.exists())
 
+    def test_the_job_says_that_its_data_is_gone(self):
+        """The server that hosts the model reads this and removes its copy."""
+        job_id = self.job()
+        self.dataset(job_id, digest("rows"))
+        client = TestClient(self.app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1:8000")
+        self.assertIs(client.get(f"/jobs/{job_id}").json()["data_erased"], False)
+        self.worker(job_id).run_once()
+        self.assertIs(client.get(f"/jobs/{job_id}").json()["data_erased"], True)
+
     def test_crash_before_ack_retries_without_changing_the_stamp(self):
         job_id = self.job()
         path = self.dataset(job_id, digest("rows"))

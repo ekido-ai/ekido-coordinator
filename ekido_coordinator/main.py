@@ -298,6 +298,7 @@ def job_view(job: Job) -> dict[str, Any]:
         "policy_hash": job.policy_hash,
         "budget_usdc": str(job.budget),
         "deadline": job.deadline.isoformat(),
+        "data_erased": job.data_erased_at is not None,  # a server that hosts the model removes its copy when it sees this
     }
 
 
