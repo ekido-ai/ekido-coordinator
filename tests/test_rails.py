@@ -107,6 +107,9 @@ class PublicJobs(WithApp):
         self.assertEqual([j["job_id"] for j in public.get("/jobs?limit=1").json()], [chain])
         self.assertEqual({j["job_id"] for j in public.get("/jobs", headers={"Authorization": "Bearer operator"}).json()}, {chain, fiat})
         self.assertEqual({j["job_id"] for j in local.get("/jobs").json()}, {chain, fiat})
+        # The budget's field is called budget_usdc for both, so each job says which money it means.
+        self.assertEqual({j["job_id"]: j["payment_rail"] for j in local.get("/jobs").json()}, {chain: "usdc", fiat: "fiat"})
+        self.assertEqual([local.get(f"/jobs/{i}").json()["payment_rail"] for i in (chain, fiat)], ["usdc", "fiat"])
         self.assertEqual(public.get(f"/jobs/{fiat}").status_code, 200)  # the live panel on the customer's page
 
 
