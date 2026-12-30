@@ -315,7 +315,8 @@ def job_view(job: Job) -> dict[str, Any]:
         "spec_hash": job.spec_hash,
         "policy": job.policy,
         "policy_hash": job.policy_hash,
-        "budget_usdc": str(job.budget),
+        "budget_usdc": str(job.budget),  # in rupees when payment_rail is "fiat"; the name is older than rupee jobs
+        "payment_rail": job.payment_rail or "usdc",
         "deadline": job.deadline.isoformat(),
         "data_erased": job.data_erased_at is not None,  # a server that hosts the model removes its copy when it sees this
     }
@@ -788,7 +789,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         if request.scope.get("public_reader"):
             query = query.where(Job.payment_rail.is_distinct_from(FIAT))  # jobs from before migration 0007 have no rail
         rows = session.scalars(query.order_by(Job.created_at.desc()).limit(max(1, min(limit, 100))))
-        return [{"job_id": j.id, "state": j.state, "total_steps": j.spec.get("total_logical_steps"), "budget_usdc": str(j.budget), "created_at": j.created_at.isoformat()} for j in rows]
+        return [{"job_id": j.id, "state": j.state, "total_steps": j.spec.get("total_logical_steps"), "budget_usdc": str(j.budget), "payment_rail": j.payment_rail or "usdc", "created_at": j.created_at.isoformat()} for j in rows]
 
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
