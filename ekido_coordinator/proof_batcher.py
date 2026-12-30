@@ -21,17 +21,18 @@ A finished bulk run on phones gets one through `PUT /bulk-proofs/{run_id}`; its 
 from __future__ import annotations
 
 import logging
+from datetime import timezone
 from typing import Protocol
 
 from eth_account import Account
-from sqlalchemy import select
+from sqlalchemy import String, cast, or_, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 from web3 import Web3
 
 from ekido_core import proofs as core_proofs
 from .chain import sender_lock
-from .models import Proof, ProofBatch
+from .models import Proof, ProofBatch, Provider, Wallet
 
 log = logging.getLogger(__name__)
 
@@ -211,7 +212,7 @@ def proof_for_job(session: Session, job_id: str) -> dict | None:
 
 def payout_evidence(session: Session, job_id: str, payee: str | None = None) -> dict | None:
     """The split and its salt for one job: what a paid provider (or the operator) needs to check that the record commits to their pay,
-    with `ekido_core.proofs.verify_payouts`. `payee` is the wallet of the provider asking, whose identity the caller has already
+    with `ekido_core.proofs.verify_payouts`. `payee` is the id of the provider asking, whose identity the caller has already
     authenticated; None means the operator. Anyone else, and an unknown job, gets None. The customer never calls this."""
     proof = session.scalar(select(Proof).where(Proof.job_id == job_id))
     if proof is None or proof.payouts_salt is None:
@@ -219,6 +220,24 @@ def payout_evidence(session: Session, job_id: str, payee: str | None = None) -> 
     if payee is not None and payee not in proof.payouts:
         return None
     return {"job_id": job_id, "payouts": dict(proof.payouts), "salt": proof.payouts_salt, "payouts_hash": _record(proof)["payouts_hash"]}
+
+
+def earnings_of(session: Session, wallet: str, limit: int = 1000) -> dict:
+    """What a device's wallet earned from rupee jobs, newest first, and where each payout's proof is. The caller has already checked
+    that the wallet itself is asking. A split names providers by id, so the wallet's own ids are looked up first."""
+    mine = set(session.scalars(select(Provider.id).join(Wallet, Wallet.id == Provider.wallet_id).where(Wallet.address == wallet.lower())))
+    rows = [] if not mine else session.scalars(select(Proof).where(or_(*(cast(Proof.payouts, String).contains(p, autoescape=True) for p in mine)))
+                           .order_by(Proof.created_at.desc(), Proof.job_id).limit(limit)).all()
+    batches = {b.id: b for b in session.scalars(select(ProofBatch).where(ProofBatch.id.in_({r.batch_id for r in rows if r.batch_id})))}
+    jobs = []
+    for row in rows:
+        paise = sum(amount for payee, amount in row.payouts.items() if payee in mine)
+        if not paise:
+            continue
+        batch = batches.get(row.batch_id)
+        jobs.append({"job_id": row.job_id, "earned_paise": paise, "at": row.created_at.replace(tzinfo=row.created_at.tzinfo or timezone.utc).isoformat(),
+                     "proof": {"status": batch.status if batch else "WAITING", "tx_hash": batch.tx_hash if batch else None}})
+    return {"currency": "INR", "total_paise": sum(j["earned_paise"] for j in jobs), "complete": len(rows) < limit, "jobs": jobs}
 
 
 def verify_on_chain(session: Session, client: AnchorClient, job_id: str) -> bool:

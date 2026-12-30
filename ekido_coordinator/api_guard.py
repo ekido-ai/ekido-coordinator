@@ -18,7 +18,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .public_view import Redactor
 
-OWN_AUTH_PREFIXES = ("/agent/ws", "/artifacts/", "/verifier/", "/providers/join")
+OWN_AUTH_PREFIXES = ("/agent/ws", "/artifacts/", "/verifier/", "/providers/join", "/providers/earnings")
 # What a public server shows anyone as it is.
 PUBLIC_READ_PATHS = frozenset({"/healthz", "/readyz", "/fees"})
 # What a public server shows anyone with every provider identity replaced by a label (public_view.py): job pages and
