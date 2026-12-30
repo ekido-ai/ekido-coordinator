@@ -1021,6 +1021,15 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         session.commit()
         return JSONResponse(status_code=201, content={"provider_id": provider.id, "name": provider.name, "created": True})
 
+    @app.get("/providers/{wallet}/earnings")
+    def provider_earnings_for_us(wallet: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+        """The same for our own Platform, which shows a person all their devices together. Behind the operator token, like the provider list."""
+        row = session.execute(select(Provider, GpuHardware.model).join(Wallet, Wallet.id == Provider.wallet_id).outerjoin(GpuHardware, GpuHardware.id == Provider.physical_gpu_id)
+                              .where(Wallet.address == wallet.lower()).limit(1)).first()
+        if row is None:
+            raise HTTPException(status_code=404, detail="no such provider")
+        return {"name": row[0].name, "status": row[0].status, "gpu_model": row[1], **proof_batcher.earnings_of(session, wallet)}
+
     @app.post("/providers/earnings")
     def provider_earnings(body: JoinProviderRequest, request: Request, session: Session = Depends(get_session)) -> JSONResponse:
         """What this wallet earned, for its owner only: the wallet signs the question, as when it joined.

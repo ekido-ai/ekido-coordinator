@@ -70,6 +70,16 @@ class ProviderEarningsTest(Base):
             with self.subTest(bad=bad):
                 self.assertEqual(self.ask(**bad).status_code, 422)
 
+    def test_our_platform_reads_one_wallet_with_the_operator_token_only(self):
+        job = self.job()
+        self.service.on_job_finished(job)
+        path = f"/providers/{Account.from_key(MINE).address}/earnings"
+        self.assertIn(self.remote.get(path).status_code, (401, 403))
+        ours = TestClient(self.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))
+        seen = ours.get(path).json()
+        self.assertEqual((seen["name"], seen["total_paise"], seen["jobs"][0]["job_id"]), ("A", 10_000, job))
+        self.assertEqual(ours.get("/providers/0x" + "9" * 40 + "/earnings").status_code, 404)
+
     def test_the_public_money_preview_of_a_rupee_job_invents_no_sums(self):
         job = self.job()
         self.service.on_job_finished(job)
