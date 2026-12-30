@@ -480,6 +480,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
                 await asyncio.sleep(300)
                 try:
                     await asyncio.to_thread(fiat.sweep)
+                    await asyncio.to_thread(fiat.platform.clean_up)
                 except Exception:
                     logging.getLogger(__name__).exception("fiat settlement sweep failed")
 

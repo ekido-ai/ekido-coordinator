@@ -336,6 +336,16 @@ class Http(unittest.TestCase):
             self.assertEqual(request.get_header("X-internal-token"), "tok-secret")
             self.assertNotIn("tok-secret", request.full_url)
 
+    def test_the_platforms_clean_ups_are_both_started_even_when_they_fail(self):
+        both = [("POST", f"http://127.0.0.1:8010/internal/{name}/sweep") for name in ("distillations", "inference")]
+        self.make().clean_up()
+        self.assertEqual([(r.method, r.full_url) for r in self.seen], both)
+        self.seen.clear()
+        with self.assertLogs("ekido_coordinator.fiat_settlement", level="ERROR") as logs:
+            self.make(code=500).clean_up()
+        self.assertEqual([(r.method, r.full_url) for r in self.seen], both)
+        self.assertNotIn("tok-secret", "".join(logs.output))
+
     def test_404_means_no_order_and_other_errors_name_only_the_status(self):
         with self.assertRaises(NoOrder):
             self.make(code=404).order("j")

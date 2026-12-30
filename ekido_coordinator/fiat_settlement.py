@@ -99,6 +99,14 @@ class HttpPlatformPayments:
     def refund(self, job_id: str) -> None:
         self._call("POST", f"/internal/payments/jobs/{job_id}/refund")
 
+    def clean_up(self) -> None:
+        """The Platform's own clean-ups, which wait for someone to start them. One failing doesn't stop the other."""
+        for path in ("/internal/distillations/sweep", "/internal/inference/sweep"):
+            try:
+                self._call("POST", path)  # refunds example writing that hung, and closes model requests that never ended
+            except Exception:
+                log.exception("the Platform's clean-up %s failed", path)
+
 
 def split_paise(budget_paise: int, earned: dict[str, Decimal]) -> dict[str, int]:
     """Share `budget_paise` in proportion to `earned`, in whole paise, adding up exactly (largest remainder)."""
