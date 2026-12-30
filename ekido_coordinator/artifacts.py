@@ -185,11 +185,6 @@ class UploadBudget:
         with self._lock:
             self._pending.pop(owner, None)
 
-    def pending_bytes(self, owner: str, now: float | None = None) -> int:
-        now = time.monotonic() if now is None else now
-        with self._lock:
-            return sum(size for size, _ in self._live(owner, now).values())
-
 
 class S3Blobs:
     """Checkpoint blobs in an S3 bucket, at blobs/<sha256>. Providers and verifiers move the bytes with short-lived

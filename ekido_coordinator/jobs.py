@@ -172,16 +172,6 @@ def commit_checkpoint(
     return checkpoint
 
 
-def latest_resumable_checkpoint(session: Session, job: Job) -> Checkpoint | None:
-    """The newest integrity-verified or accepted checkpoint. Never a rejected or unverified one."""
-    return session.scalar(
-        select(Checkpoint)
-        .where(Checkpoint.job_id == job.id, Checkpoint.state.in_(("VERIFIED", "ACCEPTED")))
-        .order_by(Checkpoint.logical_step.desc(), Checkpoint.created_at.desc())
-        .limit(1)
-    )
-
-
 def latest_accepted_checkpoint(session: Session, job: Job) -> Checkpoint | None:
     """The rollback target and the Quality Guard's reference."""
     return session.scalar(

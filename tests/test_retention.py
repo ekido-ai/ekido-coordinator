@@ -227,7 +227,7 @@ class PendingUploads(unittest.TestCase):
     def test_old_pending_uploads_age_out(self):
         budget = UploadBudget(limit=1000, window_seconds=60)
         budget.record("p", digest("a"), 900, now=0)
-        self.assertEqual(budget.pending_bytes("p", now=61), 0)
+        budget.check("p", 1000, now=61)
 
 
 if __name__ == "__main__":
