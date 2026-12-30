@@ -25,6 +25,11 @@ from ekido_coordinator.main import Settings, create_app
 from ekido_coordinator.models import DistillationJob, JobAssignment
 
 try:
+    from sqlite_tmp import temp_sqlite_engine
+except ImportError:
+    from tests.sqlite_tmp import temp_sqlite_engine
+
+try:
     from test_distillations import SEEDS, Platform, make
 except ImportError:
     from tests.test_distillations import SEEDS, Platform, make
@@ -60,8 +65,11 @@ class Devices:
 
 
 class Base(unittest.TestCase):
+    def make_engine(self):
+        return None
+
     def setUp(self):
-        self.app = create_app(Settings(database_url="sqlite://", _env_file=None, distillation_enabled=True))
+        self.app = create_app(Settings(database_url="sqlite://", _env_file=None, distillation_enabled=True), engine=self.make_engine())
         self.client = TestClient(self.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))
         self.engine = self.app.state.engine
         self.gen = self.app.state.gateway.generations
@@ -374,6 +382,9 @@ class OverTheWire(Base):
     """The same through the WebSocket, with an enrolled key and signatures."""
 
     WORKER = "0x" + "a" * 64
+
+    def make_engine(self):
+        return temp_sqlite_engine(self)
 
     def sign(self, kind, payload, seq, **fields):
         message = {"v": 1, "seq": seq, "type": kind, "payload": payload, **fields}

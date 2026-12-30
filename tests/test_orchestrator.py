@@ -4,6 +4,10 @@ try:  # job keys need a wrapper; see wrapper_setup.py
     import wrapper_setup  # noqa: F401
 except ImportError:  # run as tests.<module> (the Postgres CI step)
     from tests import wrapper_setup  # noqa: F401
+try:
+    from sqlite_tmp import temp_sqlite_engine
+except ImportError:
+    from tests.sqlite_tmp import temp_sqlite_engine
 import os
 import unittest
 from decimal import Decimal
@@ -67,8 +71,11 @@ class FakeQuality:
 
 
 class Fixture(unittest.TestCase):
+    def make_engine(self):
+        return create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+
     def setUp(self):
-        self.engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+        self.engine = self.make_engine()
         Base.metadata.create_all(self.engine)
         self.net = FakeNetwork()
         self.quality = FakeQuality()
@@ -184,6 +191,9 @@ class Placement(Fixture):
 
 
 class Restart(Fixture):
+    def make_engine(self):
+        return temp_sqlite_engine(self)
+
     def restart(self):
         from fastapi.testclient import TestClient
         from ekido_coordinator.main import Settings, create_app
@@ -549,6 +559,9 @@ class Qualification(Fixture):
 class Probation(Fixture):
     A, B = "0x" + "a" * 40, "0x" + "b" * 40
 
+    def make_engine(self):
+        return temp_sqlite_engine(self)
+
     def replacement_running(self):
         """A trained to step 100 and died. B is now running at token 2."""
         self.started_job()
@@ -626,6 +639,9 @@ class Probation(Fixture):
 
 class QualityGuard(Fixture):
     A, B, P = "0x" + "a" * 40, "0x" + "b" * 40, "0x" + "c" * 40
+
+    def make_engine(self):
+        return temp_sqlite_engine(self)
 
     def test_handover_timeout_does_not_reject_checkpoint(self):
         self.started_job()

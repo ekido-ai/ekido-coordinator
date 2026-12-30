@@ -2,6 +2,10 @@ try:  # job keys need a wrapper; see wrapper_setup.py
     import wrapper_setup  # noqa: F401
 except ImportError:  # run as tests.<module> (the Postgres CI step)
     from tests import wrapper_setup  # noqa: F401
+try:
+    from sqlite_tmp import temp_sqlite_engine
+except ImportError:
+    from tests.sqlite_tmp import temp_sqlite_engine
 import unittest
 
 from fastapi.testclient import TestClient
@@ -15,8 +19,8 @@ ALLOWED_ORIGIN = "http://127.0.0.1:3100"
 WS = "ws://127.0.0.1:8000/ws/jobs/x"
 
 
-def build(**settings):
-    return create_app(Settings(database_url="sqlite://", demo_mode=True, _env_file=None, **settings))
+def build(engine=None, **settings):
+    return create_app(Settings(database_url="sqlite://", demo_mode=True, _env_file=None, **settings), engine=engine)
 
 
 class ApiGuardTest(unittest.TestCase):
@@ -81,7 +85,7 @@ class ApiGuardTest(unittest.TestCase):
         self.assertEqual(response.headers["access-control-allow-origin"], ALLOWED_ORIGIN)
 
     def test_job_stream_follows_the_same_rule(self):
-        app = build()
+        app = build(engine=temp_sqlite_engine(self))
         with TestClient(app, **LOCAL).websocket_connect(WS) as socket:
             socket.close()
         with self.assertRaises(WebSocketDisconnect):
@@ -129,7 +133,7 @@ class ApiGuardTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(client.request(method, path, json={}).status_code, 401)
         with self.assertRaises(WebSocketDisconnect):  # Only the per-job stream is public; nothing else over WebSocket.
-            with TestClient(build(public_read=True), base_url="http://192.168.1.20:8000", client=("192.168.1.50", 50000)).websocket_connect("ws://192.168.1.20:8000/ws/other") as socket:
+            with TestClient(build(engine=temp_sqlite_engine(self), public_read=True), base_url="http://192.168.1.20:8000", client=("192.168.1.50", 50000)).websocket_connect("ws://192.168.1.20:8000/ws/other") as socket:
                 socket.receive_text()
 
     def test_a_public_job_page_never_shows_a_provider_name(self):
