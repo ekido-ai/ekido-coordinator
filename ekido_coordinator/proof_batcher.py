@@ -21,18 +21,18 @@ A finished bulk run on phones gets one through `PUT /bulk-proofs/{run_id}`; its 
 from __future__ import annotations
 
 import logging
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Protocol
 
 from eth_account import Account
-from sqlalchemy import String, cast, or_, select
+from sqlalchemy import BigInteger, cast, func, literal, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 from web3 import Web3
 
 from ekido_core import proofs as core_proofs
 from .chain import sender_lock
-from .models import Proof, ProofBatch, Provider, Wallet
+from .models import JobTransition, Proof, ProofBatch, Provider, Wallet
 
 log = logging.getLogger(__name__)
 
@@ -222,22 +222,56 @@ def payout_evidence(session: Session, job_id: str, payee: str | None = None) -> 
     return {"job_id": job_id, "payouts": dict(proof.payouts), "salt": proof.payouts_salt, "payouts_hash": _record(proof)["payouts_hash"]}
 
 
+def _provider_ids_of(session: Session, wallet: str) -> set[str]:
+    return set(session.scalars(select(Provider.id).join(Wallet, Wallet.id == Provider.wallet_id).where(Wallet.address == wallet.lower())))
+
+
+def wallet_payout_evidence(session: Session, job_id: str, wallet: str) -> dict | None:
+    """The split and salt for one job, looked up by job_id alone, only if this wallet earned a positive payout on it."""
+    mine = _provider_ids_of(session, wallet)
+    if not mine:
+        return None
+    proof = session.scalar(select(Proof).where(Proof.job_id == job_id))
+    if proof is None or proof.payouts_salt is None:
+        return None
+    if sum(amount for payee, amount in proof.payouts.items() if payee in mine) <= 0:
+        return None
+    return payout_evidence(session, job_id)
+
+
 def earnings_of(session: Session, wallet: str, limit: int = 1000) -> dict:
     """What a device's wallet earned from rupee jobs, newest first, and where each payout's proof is. The caller has already checked
     that the wallet itself is asking. A split names providers by id, so the wallet's own ids are looked up first."""
-    mine = set(session.scalars(select(Provider.id).join(Wallet, Wallet.id == Provider.wallet_id).where(Wallet.address == wallet.lower())))
-    rows = [] if not mine else session.scalars(select(Proof).where(or_(*(cast(Proof.payouts, String).contains(p, autoescape=True) for p in mine)))
-                           .order_by(Proof.created_at.desc(), Proof.job_id).limit(limit)).all()
+    mine = _provider_ids_of(session, wallet)
+    if not mine:
+        return {"currency": "INR", "total_paise": 0, "complete": True, "jobs": []}
+    row_sum = sum((func.coalesce(cast(Proof.payouts[p].as_string(), BigInteger), 0) for p in sorted(mine)), literal(0))
+    total_paise = int(session.scalar(select(func.coalesce(func.sum(row_sum), 0)).where(row_sum > 0)) or 0)
+    shown = max(0, limit)
+    rows = session.scalars(select(Proof).where(row_sum > 0).order_by(Proof.created_at.desc(), Proof.job_id).limit(shown + 1)).all()
+    complete = len(rows) <= shown
+    rows = rows[:shown]
     batches = {b.id: b for b in session.scalars(select(ProofBatch).where(ProofBatch.id.in_({r.batch_id for r in rows if r.batch_id})))}
+    settled_times: dict[str, datetime] = {}
+    if rows:
+        for job_id, when in session.execute(
+            select(JobTransition.job_id, JobTransition.created_at)
+            .where(JobTransition.job_id.in_([r.job_id for r in rows]), JobTransition.to_state == "SETTLED")
+            .order_by(JobTransition.seq)
+        ):
+            settled_times[job_id] = when
     jobs = []
     for row in rows:
         paise = sum(amount for payee, amount in row.payouts.items() if payee in mine)
         if not paise:
             continue
         batch = batches.get(row.batch_id)
-        jobs.append({"job_id": row.job_id, "earned_paise": paise, "at": row.created_at.replace(tzinfo=row.created_at.tzinfo or timezone.utc).isoformat(),
+        at = row.created_at.replace(tzinfo=row.created_at.tzinfo or timezone.utc).isoformat()
+        settled = settled_times.get(row.job_id) or row.created_at
+        settled_at = settled.replace(tzinfo=settled.tzinfo or timezone.utc).isoformat()
+        jobs.append({"job_id": row.job_id, "earned_paise": paise, "at": at, "settled_at": settled_at,
                      "proof": {"status": batch.status if batch else "WAITING", "tx_hash": batch.tx_hash if batch else None}})
-    return {"currency": "INR", "total_paise": sum(j["earned_paise"] for j in jobs), "complete": len(rows) < limit, "jobs": jobs}
+    return {"currency": "INR", "total_paise": total_paise, "complete": complete, "jobs": jobs}
 
 
 def verify_on_chain(session: Session, client: AnchorClient, job_id: str) -> bool:

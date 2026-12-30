@@ -85,3 +85,51 @@ class ProviderEarningsTest(Base):
         self.service.on_job_finished(job)
         shown = TestClient(self.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)).get(f"/jobs/{job}/settlement-preview").json()
         self.assertEqual((shown["payment_rail"], shown["payouts"], shown["refund"]), ("fiat", {}, None))
+
+    def test_total_counts_all_paid_jobs_settled_at_and_single_job_lookup_ignores_limit(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+        from ekido_coordinator import proof_batcher
+        from ekido_coordinator.models import JobTransition, Proof
+
+        base_time = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+        job_ids = []
+        for idx in range(3):
+            self.books.status = "HELD"
+            jid = self.job()
+            self.service.on_job_finished(jid)
+            with Session(self.engine) as s:
+                proof = s.query(Proof).filter(Proof.job_id == jid).one()
+                proof.created_at = base_time + timedelta(minutes=idx)
+                tr = s.query(JobTransition).filter(JobTransition.job_id == jid, JobTransition.to_state == "SETTLED").one()
+                tr.created_at = base_time + timedelta(minutes=idx, seconds=30)
+                s.commit()
+            job_ids.append(jid)
+        # Add a bulk proof whose key contains our provider id as a suffix: must not count.
+        with Session(self.engine) as s:
+            proof_batcher.record_proof(s, job_id="bulk-run-1", terms_hash="a" * 64, verdict_hash="b" * 64,
+                                       payouts={f"device-milli-paise:{self.provider}": 777_777})
+        wallet = Account.from_key(MINE).address
+        with Session(self.engine) as s:
+            cut = proof_batcher.earnings_of(s, wallet, limit=2)
+            exact = proof_batcher.earnings_of(s, wallet, limit=3)
+        self.assertEqual(cut["total_paise"], 30_000)
+        self.assertFalse(cut["complete"])
+        self.assertEqual([j["job_id"] for j in cut["jobs"]], [job_ids[2], job_ids[1]])
+        self.assertEqual(cut["jobs"][0]["settled_at"], (base_time + timedelta(minutes=2, seconds=30)).isoformat())
+        self.assertEqual(exact["total_paise"], 30_000)
+        self.assertTrue(exact["complete"])
+        self.assertEqual(len(exact["jobs"]), 3)
+        # Single job route must NOT call earnings_of (must look up the single proof directly, even past the limit).
+        Batcher(self.engine, FakeAnchor()).run_once()
+        with patch.object(proof_batcher, "earnings_of", side_effect=AssertionError("must not scan the limited list")):
+            got = self.ask(job_id=job_ids[0])
+            denied = self.ask(key=OTHER, job_id=job_ids[0])
+        self.assertEqual(got.status_code, 200)
+        self.assertEqual(got.json()["job_id"], job_ids[0])
+        self.assertEqual(denied.status_code, 404)
+        # Operator route returns settled_at too.
+        ours = TestClient(self.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))
+        seen = ours.get(f"/providers/{wallet}/earnings").json()
+        self.assertEqual(seen["total_paise"], 30_000)
+        self.assertIn("settled_at", seen["jobs"][0])

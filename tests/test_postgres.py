@@ -99,6 +99,25 @@ class OnPostgres(unittest.TestCase):
         stored = self.session.execute(select(Settlement.status).where(Settlement.job_id == job.id)).scalar_one()
         self.assertEqual(stored, "AWAITING_SIGNATURES")
 
+    def test_a_wallets_earnings_are_added_up_from_the_json_payouts(self):
+        # The total is read inside the JSON column, which Postgres and SQLite do in different ways.
+        from ekido_coordinator import proof_batcher
+        from ekido_coordinator.models import Proof, Provider, Wallet
+
+        wallet = Wallet(address="0x" + "ab" * 20, role="provider")
+        self.session.add(wallet)
+        self.session.flush()
+        mine = [Provider(name=f"PG {i}", wallet_id=wallet.id, kind="REAL", price_per_step=Decimal("0.001"), enrolled_key=f"pg-signer-{i}") for i in range(2)]
+        self.session.add_all(mine)
+        self.session.flush()
+        for payouts in ({mine[0].id: 8910}, {mine[0].id: 40, mine[1].id: 50, "someone-else": 7}, {"someone-else": 3_000_000_000}):
+            job = jobs.create_job(self.session, spec={"template": "synthetic-linear/v1"}, policy={}, budget=Decimal("1"), deadline_seconds=600)
+            self.session.add(Proof(job_id=job.id, terms_hash="a" * 64, verdict_hash="b" * 64, payouts=payouts, payouts_salt="c" * 64))
+        self.session.commit()
+        got = proof_batcher.earnings_of(self.session, "0x" + "AB" * 20, limit=1)
+        self.assertEqual((got["total_paise"], got["complete"], len(got["jobs"])), (9000, False, 1))
+        self.assertEqual(sorted(j["earned_paise"] for j in proof_batcher.earnings_of(self.session, wallet.address)["jobs"]), [90, 8910])
+
     def test_job_keys_table_stores_binary_wrapped_keys_once_per_job(self):
         # A12: the wrapped identity is bytea, a job has at most one key, and a release works through Postgres.
         from sqlalchemy.exc import IntegrityError

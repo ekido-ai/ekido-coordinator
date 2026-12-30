@@ -279,6 +279,33 @@ class Checking(WithFakeDevices):
         self.assertIsNotNone(self.gen.claim_check("0x" + "d" * 40))
         self.assertFalse(self.check())
 
+    def test_an_older_checked_job_waiting_to_report_does_not_starve_newer_checks(self):
+        # First (older) job is CHECKING and already has an outcome waiting on the Platform.
+        self.ready()
+        self.gen.claim_check(CHECKER)
+        self.check()
+        self.change(created_at=generation._now() - timedelta(minutes=10), checked_at=generation._now() - timedelta(minutes=6))
+        # Second (newer) job is CHECKING without an outcome.
+        spec, seeds = make()
+        second_id = self.client.post("/distillations", json={"distillation_id": "d-2", "spec": spec, "seeds_jsonl": seeds},
+                                     headers={"host": "127.0.0.1"}).json()["job_id"]
+        with Session(self.engine) as session:
+            second = session.get(DistillationJob, second_id)
+            second.state, second.rows_jsonl, second.report, second.signer = "CHECKING", ROWS, {"generated_rows": 1}, "0xkey"
+            second.fencing_token = 1
+            session.commit()
+        claimed = self.gen.claim_check("0x" + "d" * 40)
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["job_id"], second_id)
+        # Once the newer job has an outcome too, nothing is handed out (not even the older one after CHECK_AGAIN).
+        with Session(self.engine) as session:
+            second = session.get(DistillationJob, second_id)
+            second.outcome = {"passed": True, "reasons": []}
+            second.checked_at = generation._now() - timedelta(minutes=6)
+            session.commit()
+        self.change(checked_at=generation._now() - timedelta(minutes=6))
+        self.assertIsNone(self.gen.claim_check("0x" + "d" * 40))
+
     def test_the_platform_being_down_only_delays_it(self):
         self.ready()
         self.gen.claim_check(CHECKER)
@@ -291,6 +318,56 @@ class Checking(WithFakeDevices):
         self.gen.sweep()
         self.gen.sweep()
         self.assertEqual(len(self.platform.calls), 1)
+
+    def test_an_orphan_404_is_retried_for_one_hour_then_closed_without_customer_text(self):
+        from ekido_coordinator import distillations
+
+        class Answering:
+            def __init__(self, status):
+                self.status, self.calls = status, 0
+
+            def generated(self, distillation_id, rows_jsonl, passed, reasons, *, generation_job_id=None):
+                self.calls += 1
+                raise distillations.PlatformRefused(self.status, f"the Platform answered {self.status}")
+
+            def failed(self, distillation_id, reason, *, generation_job_id=None):
+                self.calls += 1
+                raise distillations.PlatformRefused(self.status, f"the Platform answered {self.status}")
+
+        self.ready()
+        self.gen.claim_check(CHECKER)
+        self.change(moved_at=generation._now() - timedelta(hours=2))  # old move before outcome is known
+        self.check()
+        self.gen.platform = platform = Answering(404)
+        # Right after the outcome is known: keep trying.
+        with self.assertLogs(level="WARNING"):
+            self.gen.sweep()
+        self.assertEqual((platform.calls, self.row().state, self.row().rows_jsonl), (1, "CHECKING", ROWS))
+        # Still under one hour: keep trying.
+        self.change(moved_at=generation._now() - timedelta(minutes=59))
+        with self.assertLogs(level="WARNING"):
+            self.gen.sweep()
+        self.assertEqual((platform.calls, self.row().state), (2, "CHECKING"))
+        # A 500 error past one hour is still retried as today.
+        self.change(moved_at=generation._now() - timedelta(minutes=61))
+        self.gen.platform = err = Answering(500)
+        with self.assertLogs(level="WARNING"):
+            self.gen.sweep()
+        self.assertEqual((err.calls, self.row().state, self.row().rows_jsonl), (1, "CHECKING", ROWS))
+        # Back to 404 past one hour: close for good, drop customer text, log job id only.
+        self.gen.platform = platform
+        with self.assertLogs("ekido_coordinator.generation", level="WARNING") as logs:
+            self.gen.sweep()
+        row = self.row()
+        self.assertEqual((row.state, row.seeds_jsonl, row.rows_jsonl, row.progress, row.report), ("FAILED", None, None, None, None))
+        joined = "\n".join(logs.output)
+        self.assertIn(self.job_id, joined)
+        self.assertNotIn("parcel", joined)
+        self.assertNotIn("d-1", joined)
+        # Closed for good: no further calls.
+        calls_before = platform.calls
+        self.gen.sweep()
+        self.assertEqual(platform.calls, calls_before)
 
 
 class OverTheWire(Base):
