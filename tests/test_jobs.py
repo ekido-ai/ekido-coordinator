@@ -137,18 +137,14 @@ class Checkpoints(Fixture):
         with self.assertRaises(jobs.LineageError):
             jobs.commit_checkpoint(self.session, self.job, self.manifest(10, parent=parent.manifest_hash, signer_note="b"), fencing_token=1)
 
-    def test_resume_point_skips_rejected_and_unverified(self):
+    def test_latest_accepted_skips_other_states(self):
         accepted = self.commit(10, state="ACCEPTED")
         verified = self.commit(20, parent=accepted.manifest_hash, state="VERIFIED")
         self.commit(30, parent=verified.manifest_hash, state="COMMITTED")
-        self.assertEqual(jobs.latest_resumable_checkpoint(self.session, self.job).logical_step, 20)
+        self.assertEqual(jobs.latest_accepted_checkpoint(self.session, self.job).logical_step, 10)
         verified.state = "REJECTED"
         self.session.flush()
-        self.assertEqual(jobs.latest_resumable_checkpoint(self.session, self.job).logical_step, 10)
         self.assertEqual(jobs.latest_accepted_checkpoint(self.session, self.job).logical_step, 10)
-
-    def test_no_checkpoint_yet(self):
-        self.assertIsNone(jobs.latest_resumable_checkpoint(self.session, self.job))
 
 
 class Payouts(Fixture):

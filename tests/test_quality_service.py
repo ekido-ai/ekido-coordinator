@@ -9,7 +9,7 @@ from unittest.mock import patch
 from eth_account import Account
 
 from ekido_core.signing import sign_document
-from ekido_coordinator.quality_service import EvaluationStopped, EvaluationTask, QualityTimeout, QuorumQuality, quorum_decision
+from ekido_coordinator.quality_service import EvaluationStopped, EvaluationTask, QualityTimeout, QuorumQuality
 
 KEYS = ["0x" + c * 64 for c in "123"]
 ADDRESSES = [Account.from_key(k).address for k in KEYS]
@@ -25,28 +25,6 @@ def report(key, verdict="PASS", checkpoint=CHECKPOINT):
 
 def service(quorum=2, timeout=5.0):
     return QuorumQuality(set(ADDRESSES), quorum, timeout)
-
-
-class Decision(unittest.TestCase):
-    allowed = {a.lower() for a in ADDRESSES}
-
-    def test_needs_quorum(self):
-        self.assertIsNone(quorum_decision([report(KEYS[0])], CHECKPOINT, 2, self.allowed))
-        self.assertEqual(quorum_decision([report(KEYS[0]), report(KEYS[1])], CHECKPOINT, 2, self.allowed), "PASS")
-
-    def test_one_verifier_cannot_count_twice(self):
-        self.assertIsNone(quorum_decision([report(KEYS[0]), report(KEYS[0])], CHECKPOINT, 2, self.allowed))
-
-    def test_outsider_does_not_count(self):
-        self.assertIsNone(quorum_decision([report(KEYS[0]), report(OUTSIDER)], CHECKPOINT, 2, self.allowed))
-
-    def test_tampered_report_does_not_count(self):
-        forged = report(KEYS[1], "FAIL")
-        forged["verdict"] = "PASS"
-        self.assertIsNone(quorum_decision([report(KEYS[0]), forged], CHECKPOINT, 2, self.allowed))
-
-    def test_other_checkpoint_does_not_count(self):
-        self.assertIsNone(quorum_decision([report(KEYS[0]), report(KEYS[1], checkpoint="b" * 64)], CHECKPOINT, 2, self.allowed))
 
 
 class FinalWait(unittest.TestCase):

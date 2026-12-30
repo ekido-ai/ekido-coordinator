@@ -54,22 +54,6 @@ EVALUATION_CLAIM_LEASE_SECONDS = 180
 PROGRESS_WINDOW = 600
 
 
-def quorum_decision(reports: list[dict], checkpoint_hash: str, quorum: int, allowed: set[str]) -> str | None:
-    """PASS or FAIL once enough distinct allowlisted verifiers agree. A failure quorum is checked first."""
-    votes: dict[str, set[str]] = {"PASS": set(), "FAIL": set()}
-    for report in reports:
-        signer = str(report.get("signer", "")).lower()
-        if signer not in allowed or report.get("checkpoint_hash") != checkpoint_hash or report.get("verdict") not in votes:
-            continue
-        if verify_document(report, report.get("signature", ""), signer):
-            votes[report["verdict"]].add(signer)
-    if len(votes["FAIL"]) >= quorum:
-        return "FAIL"
-    if len(votes["PASS"]) >= quorum:
-        return "PASS"
-    return None
-
-
 @dataclass
 class EvaluationTask:
     task_id: str
