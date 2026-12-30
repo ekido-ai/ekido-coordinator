@@ -17,6 +17,11 @@ job which finishes early or cheaply does not refund its unspent budget to the cu
 on the unspent part, and the invoice, which is issued on the full amount), not a rounding detail. A job that earned nothing is refunded in full.
 Both Platform calls are idempotent, so a retry is safe. If the Platform cannot be reached the error is raised so the caller
 can log it; `sweep` finishes anything missed (run it from the same process on a timer).
+
+**Proof.** A settled job also gets the record that goes on the chain in the next batch (proof_batcher.py): the hash of the quote the customer
+paid for, the hash of the checkers' signed verdict, and the salted hash of the split. The quote's hash and the split come from the Platform's
+own books, so the record says what was really paid, also when the settlement was finished by a later attempt. Recording never holds up a
+payment: if it fails, the sweep records it.
 """
 
 from __future__ import annotations
@@ -33,10 +38,13 @@ from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from ekido_core.canonical import document_hash
 from ekido_core.job_states import JobState
 
 from . import jobs as job_service
-from .models import Job
+from . import proof_batcher
+from .models import Job, Proof, QualityDecision
+from .rails import FIAT
 from .request_id import forward_request_id
 
 log = logging.getLogger(__name__)
@@ -129,6 +137,8 @@ class FiatSettlement:
             if info.get("status") in ("SETTLED", "REFUNDED"):
                 outcome = info["status"].lower()
                 self._close(job_id, outcome)
+                if outcome == "settled":
+                    self._try_proof(job_id)
                 return outcome
             with Session(self.engine) as session:
                 payouts = self._earned(session, session.get(Job, job_id))
@@ -139,9 +149,39 @@ class FiatSettlement:
                 return "refunded"
             self.platform.settle(job_id, split)
             self._close(job_id, "settled")
+            self._try_proof(job_id)
             return "settled"
         except NoOrder:
             return "not-fiat"
+
+    def _try_proof(self, job_id: str) -> bool:
+        """Record a settled job's proof. The money is already done with, so a failure is only logged; the sweep tries again."""
+        try:
+            return self._record_proof(job_id)
+        except Exception:
+            log.exception("couldn't record the proof of rupee job %s", job_id)
+            return False
+
+    def _record_proof(self, job_id: str) -> bool:
+        with Session(self.engine) as session:
+            tip = job_service.latest_accepted_checkpoint(session, session.get(Job, job_id))
+            decision = session.scalar(select(QualityDecision).where(QualityDecision.job_id == job_id, QualityDecision.checkpoint_hash == tip.manifest_hash)) if tip else None
+            if decision is None or not decision.reports:
+                return False  # no signed verdict for the accepted model: there is nothing to prove
+            verdict_hash = document_hash({"job_id": job_id, "checkpoint_hash": decision.checkpoint_hash, "reports": decision.reports})
+        info = self.platform.order(job_id)
+        if info.get("status") != "SETTLED" or not info.get("terms_hash") or not info.get("payouts"):
+            return False  # not settled in the Platform's books, or a Platform from before it said these
+        with Session(self.engine) as session:
+            proof_batcher.record_proof(session, job_id=job_id, terms_hash=info["terms_hash"], verdict_hash=verdict_hash, payouts=info["payouts"])
+        return True
+
+    def record_missing_proofs(self) -> int:
+        """Settled rupee jobs with a signed verdict and no proof yet: a first try that failed, or a job from before proofs."""
+        with Session(self.engine) as session:
+            ids = list(session.scalars(select(Job.id).where(Job.state == JobState.SETTLED.value, Job.payment_rail == FIAT,
+                                                            Job.id.in_(select(QualityDecision.job_id)), Job.id.not_in(select(Proof.job_id)))))
+        return sum(self._try_proof(job_id) for job_id in ids)
 
     def _close(self, job_id: str, outcome: str) -> None:
         """Record on the job that its money is done with, only after the Platform has confirmed it.
@@ -223,4 +263,5 @@ class FiatSettlement:
             except Exception:
                 log.exception("fiat settlement of job %s failed", job_id)
                 counts["error"] += 1
+        self.record_missing_proofs()
         return counts

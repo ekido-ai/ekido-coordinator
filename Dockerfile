@@ -18,7 +18,7 @@ COPY alembic ./alembic
 COPY ekido_coordinator ./ekido_coordinator
 COPY sepolia_coordinator.py .
 ENV DATABASE_URL=sqlite:////data/jobs.db ARTIFACT_DIR=/data/artifacts \
-    ESCROW_ARTIFACT=/contracts/GPUChainEscrow.json ANCHOR_ARTIFACT=/contracts/ProofAnchor.json \
+    ESCROW_ARTIFACT=/contracts/GPUChainEscrow.json \
     COORDINATOR_HOST=0.0.0.0
 EXPOSE 8003
 CMD ["python", "sepolia_coordinator.py"]

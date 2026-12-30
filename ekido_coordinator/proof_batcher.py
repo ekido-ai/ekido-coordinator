@@ -14,16 +14,13 @@
 5. `proof_for_job` gives a customer their record, place and audit path; `verify_on_chain` checks it against the contract.
 
 The contract holds no money and only this coordinator's address may write to it. It is deployed only after Piyush's "haan".
-Settlement records the proof of a passed job paid on-chain. Jobs paid in rupees do not get one yet.
+Settlement records the proof of a passed job: `SettlementService` for one paid on-chain, `FiatSettlement` for one paid in rupees.
 A finished bulk run on phones gets one through `PUT /bulk-proofs/{run_id}`; its `job_id` is the run's ID.
 """
 
 from __future__ import annotations
 
-import json
 import logging
-import os
-from pathlib import Path
 from typing import Protocol
 
 from eth_account import Account
@@ -40,8 +37,23 @@ log = logging.getLogger(__name__)
 
 ANCHORED, PENDING, MISMATCH = "ANCHORED", "PENDING", "MISMATCH"
 MAX_BATCH = 1000
-# ANCHOR_ARTIFACT points at the compiled ProofAnchor when the contracts aren't three folders up (a split-repo checkout).
-DEFAULT_ARTIFACT = Path(os.environ.get("ANCHOR_ARTIFACT") or Path(__file__).resolve().parents[3] / "contracts" / "out" / "ProofAnchor.sol" / "ProofAnchor.json")
+
+
+def _function(name: str, inputs: dict[str, str], outputs: dict[str, str], mutability: str) -> dict:
+    def typed(fields: dict[str, str]) -> list[dict]:
+        return [{"name": field, "type": kind, "internalType": kind} for field, kind in fields.items()]
+
+    return {"type": "function", "name": name, "inputs": typed(inputs), "outputs": typed(outputs), "stateMutability": mutability}
+
+
+# The functions of ekido-contracts/src/ProofAnchor.sol that we call. Kept here so that a server needs no compiled contract file; the tests
+# compare them with the compiled contract, and write to a real one.
+ANCHOR_ABI = [
+    _function("anchor", {"root": "bytes32", "count": "uint64"}, {"id": "uint256"}, "nonpayable"),
+    _function("getBatch", {"id": "uint256"}, {"root": "bytes32", "count": "uint64", "time": "uint64"}, "view"),
+    _function("isAnchored", {"root": "bytes32"}, {"found": "bool", "id": "uint256"}, "view"),
+    _function("batchCount", {}, {"": "uint256"}, "view"),
+]
 
 
 class ProofError(RuntimeError):
@@ -62,10 +74,9 @@ class AnchorClient(Protocol):
 
 
 class Web3AnchorClient:
-    def __init__(self, rpc_url: str, anchor_address: str, private_key: str, *, artifact: Path = DEFAULT_ARTIFACT, timeout: float = 120.0):
+    def __init__(self, rpc_url: str, anchor_address: str, private_key: str, *, timeout: float = 120.0):
         self.w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 30}))
-        abi = json.loads(Path(artifact).read_text(encoding="utf-8"))["abi"]
-        self.contract = self.w3.eth.contract(address=Web3.to_checksum_address(anchor_address), abi=abi)
+        self.contract = self.w3.eth.contract(address=Web3.to_checksum_address(anchor_address), abi=ANCHOR_ABI)
         self.account = Account.from_key(private_key)
         self.timeout = timeout
         self._lock = sender_lock(self.account.address)  # shared with the escrow client: settlements use the same wallet

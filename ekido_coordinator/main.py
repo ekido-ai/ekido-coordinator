@@ -704,6 +704,13 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
             raise HTTPException(status_code=422, detail=str(exc)) from None
         return bulk_proof(session, str(run_id))
 
+    @app.get("/jobs/{job_id}/proof")
+    def read_job_proof(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+        """A settled job's hashes and their place on the chain, for the Platform to show its customer. The operator API: not a public read."""
+        if session.get(Job, job_id) is None or session.scalar(select(Proof.id).where(Proof.job_id == job_id)) is None:
+            raise HTTPException(status_code=404, detail="no proof for this job")
+        return bulk_proof(session, job_id)
+
     @app.get("/bulk-proofs/{run_id}")
     def read_bulk_proof(run_id: UUID, session: Session = Depends(get_session)) -> dict[str, Any]:
         if session.get(Job, str(run_id)) is not None or session.scalar(select(Proof.id).where(Proof.job_id == str(run_id))) is None:
