@@ -3,14 +3,17 @@ try:  # job keys need a wrapper; see wrapper_setup.py
     import wrapper_setup  # noqa: F401
 except ImportError:  # run as tests.<module> (the Postgres CI step)
     from tests import wrapper_setup  # noqa: F401
+try:
+    from sqlite_tmp import temp_sqlite_engine
+except ImportError:
+    from tests.sqlite_tmp import temp_sqlite_engine
 import time
 import unittest
 from decimal import Decimal
 from unittest.mock import Mock, patch
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import StaticPool
 
 from ekido_coordinator import jobs
 from ekido_coordinator.models import Base, Checkpoint, Job, JobBinding, Settlement, SettlementProposal
@@ -19,9 +22,8 @@ from ekido_coordinator.settlement_service import SettlementService, VerdictTask,
 
 class SettlementRecovery(unittest.TestCase):
     def setUp(self):
-        # One shared connection, so the settlement thread sees the same in-memory database.
-        self.engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
-        self.addCleanup(self.engine.dispose)
+        # One shared file, so the settlement thread opens its own connection to the same database.
+        self.engine = temp_sqlite_engine(self)
         Base.metadata.create_all(self.engine)
         with Session(self.engine) as session:
             job = jobs.create_job(session, spec={"template": "synthetic-linear/v1"}, policy={}, budget=Decimal("5"), deadline_seconds=600)

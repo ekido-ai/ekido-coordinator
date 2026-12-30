@@ -5,6 +5,7 @@ import threading
 import unittest
 
 from ekido_core.job_states import JobState
+from tests.sqlite_tmp import temp_sqlite_engine
 from tests.test_orchestrator import Fixture
 
 
@@ -27,6 +28,9 @@ class SlowEarlyCheck:
 
 
 class EarlyCheckOverlapsFinal(Fixture):
+    def make_engine(self):
+        return temp_sqlite_engine(self)
+
     def setUp(self):
         super().setUp()
         self.orch.quality = self.quality = SlowEarlyCheck()

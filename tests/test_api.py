@@ -4,6 +4,10 @@ try:  # job keys need a wrapper; see wrapper_setup.py
     import wrapper_setup  # noqa: F401
 except ImportError:  # run as tests.<module> (the Postgres CI step)
     from tests import wrapper_setup  # noqa: F401
+try:
+    from sqlite_tmp import temp_sqlite_engine
+except ImportError:
+    from tests.sqlite_tmp import temp_sqlite_engine
 import copy
 import unittest
 from eth_account import Account
@@ -157,46 +161,42 @@ class ApiTest(unittest.TestCase):
         self.assertEqual([e["id"] for e in events], [2, 3])
 
     def test_concurrent_events_never_collide(self):
-        import tempfile
         import threading
-        from pathlib import Path
 
-        from sqlalchemy import create_engine
         from sqlalchemy.orm import Session
 
         from ekido_coordinator.events import events_after, record_event
         from ekido_coordinator.models import Base
 
-        with tempfile.TemporaryDirectory() as tmp:
-            engine = create_engine(f"sqlite:///{Path(tmp) / 'race.db'}", connect_args={"timeout": 30})
-            Base.metadata.create_all(engine)
-            errors = []
+        engine = temp_sqlite_engine(self)
+        Base.metadata.create_all(engine)
+        errors = []
 
-            def emit():
-                try:
-                    for _ in range(15):
-                        with Session(engine) as session:
-                            record_event(session, None, "telemetry.sample", "race-job", {})
-                            session.commit()
-                except Exception as exc:  # This test exists to surface exactly these.
-                    errors.append(exc)
+        def emit():
+            try:
+                for _ in range(15):
+                    with Session(engine) as session:
+                        record_event(session, None, "telemetry.sample", "race-job", {})
+                        session.commit()
+            except Exception as exc:  # This test exists to surface exactly these.
+                errors.append(exc)
 
-            threads = [threading.Thread(target=emit) for _ in range(6)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-            self.assertEqual(errors, [])
-            with Session(engine) as session:
-                self.assertEqual(sorted(e["id"] for e in events_after(session, "race-job", 0)), list(range(1, 91)))
-            engine.dispose()
+        threads = [threading.Thread(target=emit) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        with Session(engine) as session:
+            self.assertEqual(sorted(e["id"] for e in events_after(session, "race-job", 0)), list(range(1, 91)))
 
     def test_websocket_replays_backlog_then_streams_live(self):
-        job_id = self.create().json()["job_id"]
-        self.client.post("/demo/faults", json={"job_id": job_id, "kind": "OOM"})
-        with self.client.websocket_connect(f"ws://127.0.0.1:8000/ws/jobs/{job_id}") as socket:
+        client = local_client(create_app(Settings(database_url="sqlite://", demo_mode=True, _env_file=None), engine=temp_sqlite_engine(self)))
+        job_id = client.post("/jobs", json=BODY).json()["job_id"]
+        client.post("/demo/faults", json={"job_id": job_id, "kind": "OOM"})
+        with client.websocket_connect(f"ws://127.0.0.1:8000/ws/jobs/{job_id}") as socket:
             self.assertEqual(socket.receive_json()["data"]["fault_kind"], "OOM")
-            self.client.post("/demo/faults", json={"job_id": job_id, "kind": "DISCONNECT"})
+            client.post("/demo/faults", json={"job_id": job_id, "kind": "DISCONNECT"})
             self.assertEqual(socket.receive_json()["data"]["fault_kind"], "DISCONNECT")
 
 

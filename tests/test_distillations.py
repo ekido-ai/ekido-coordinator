@@ -4,6 +4,10 @@ try:  # job keys need a wrapper; see wrapper_setup.py
     import wrapper_setup  # noqa: F401
 except ImportError:  # run as tests.<module> (the Postgres CI step)
     from tests import wrapper_setup  # noqa: F401
+try:
+    from sqlite_tmp import temp_sqlite_engine
+except ImportError:
+    from tests.sqlite_tmp import temp_sqlite_engine
 
 import io
 import unittest
@@ -145,48 +149,39 @@ class Accepting(Base):
         self.assertNotIn("mera parcel", "\n".join(captured.output))
 
     def test_concurrent_same_create_requests_return_the_same_job(self):
-        import os
-        import tempfile
         import threading
-        from sqlalchemy import create_engine
         from ekido_coordinator.models import Base as Tables
 
-        fd, path = tempfile.mkstemp(suffix=".sqlite")
-        os.close(fd)
-        engine = create_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
-        try:
-            Tables.metadata.create_all(engine)
-            spec, data = make()
-            barrier = threading.Barrier(2)
-            results, errors = [], []
+        engine = temp_sqlite_engine(self)
+        Tables.metadata.create_all(engine)
+        spec, data = make()
+        barrier = threading.Barrier(2)
+        results, errors = [], []
 
-            class SyncedSession(Session):
-                def scalar(self, *args, **kwargs):
-                    value = super().scalar(*args, **kwargs)
-                    if not getattr(self, "_waited", False):
-                        self._waited = True
-                        barrier.wait(timeout=5)
-                    return value
+        class SyncedSession(Session):
+            def scalar(self, *args, **kwargs):
+                value = super().scalar(*args, **kwargs)
+                if not getattr(self, "_waited", False):
+                    self._waited = True
+                    barrier.wait(timeout=5)
+                return value
 
-            def run():
-                try:
-                    with SyncedSession(engine) as s:
-                        job = distillations.create(s, distillation_id="d-race", spec=spec, seeds_jsonl=data, enabled=True)
-                        results.append(job.job_id)
-                except Exception as exc:
-                    errors.append(exc)
+        def run():
+            try:
+                with SyncedSession(engine) as s:
+                    job = distillations.create(s, distillation_id="d-race", spec=spec, seeds_jsonl=data, enabled=True)
+                    results.append(job.job_id)
+            except Exception as exc:
+                errors.append(exc)
 
-            threads = [threading.Thread(target=run) for _ in range(2)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join(timeout=10)
-            self.assertEqual(errors, [])
-            self.assertEqual(len(results), 2)
-            self.assertEqual(results[0], results[1])
-        finally:
-            engine.dispose()
-            os.unlink(path)
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0], results[1])
 
 
 class Reporting(Base):
