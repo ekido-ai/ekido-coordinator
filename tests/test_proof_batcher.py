@@ -365,7 +365,7 @@ class RealContractTests(Base):
         cls.node.wait(timeout=10)
 
     def test_a_batch_is_anchored_on_the_real_contract_and_checks_out_and_a_stranger_cannot_write(self):
-        client = proof_batcher.Web3AnchorClient("http://127.0.0.1:8561", self.address, COORDINATOR_KEY, artifact=ARTIFACT)
+        client = proof_batcher.Web3AnchorClient("http://127.0.0.1:8561", self.address, COORDINATOR_KEY)
         self.batcher = Batcher(self.engine, client)
         self.add(7)
         batch = self.batcher.run_once()
@@ -378,7 +378,7 @@ class RealContractTests(Base):
         with self.assertRaises(Exception):
             client.anchor(bytes.fromhex(batch.root), 7)
         # Someone who is not the coordinator cannot write.
-        stranger = proof_batcher.Web3AnchorClient("http://127.0.0.1:8561", self.address, OWNER_KEY, artifact=ARTIFACT)
+        stranger = proof_batcher.Web3AnchorClient("http://127.0.0.1:8561", self.address, OWNER_KEY)
         with self.assertRaises(Exception):
             stranger.anchor(b"\x01" * 32, 1)
         self.assertEqual(client.contract.functions.batchCount().call(), 1)
@@ -390,6 +390,14 @@ class RealContractTests(Base):
         self.assertTrue(verify_on_chain(self.session, client, "job-0009"))
 
 
+@unittest.skipUnless(ARTIFACT.exists(), "needs the compiled ProofAnchor (forge build in ekido-contracts)")
+class ContractFunctionsTests(unittest.TestCase):
+    def test_our_copy_matches_the_compiled_contract(self):
+        compiled = {entry["name"]: entry for entry in json.loads(ARTIFACT.read_text(encoding="utf-8"))["abi"] if entry["type"] == "function"}
+        for ours in proof_batcher.ANCHOR_ABI:
+            self.assertEqual(ours, compiled[ours["name"]])
+
+
 class SharedWalletTests(unittest.TestCase):
     def test_settlements_and_anchors_of_one_wallet_wait_for_each_other(self):
         from ekido_coordinator.chain import EscrowClient
@@ -399,8 +407,8 @@ class SharedWalletTests(unittest.TestCase):
             abi.write_text('{"abi": []}', encoding="utf-8")
             address, key = "0x" + "11" * 20, "0x" + "01" * 32
             escrow = EscrowClient("http://127.0.0.1:1", address, key, artifact=abi)
-            anchor = proof_batcher.Web3AnchorClient("http://127.0.0.1:1", address, key, artifact=abi)
-            other = proof_batcher.Web3AnchorClient("http://127.0.0.1:1", address, "0x" + "02" * 32, artifact=abi)
+            anchor = proof_batcher.Web3AnchorClient("http://127.0.0.1:1", address, key)
+            other = proof_batcher.Web3AnchorClient("http://127.0.0.1:1", address, "0x" + "02" * 32)
         self.assertIs(escrow._lock, anchor._lock)
         self.assertIsNot(anchor._lock, other._lock)
 
