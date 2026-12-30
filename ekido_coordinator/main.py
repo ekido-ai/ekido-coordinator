@@ -76,7 +76,8 @@ class Settings(BaseSettings):
     kms_key_id: str = "alias/ekido-data"  # with "gcp-kms": projects/P/locations/L/keyRings/R/cryptoKeys/K
     kms_region: str = "ap-south-1"
     local_wrap_identity: str = ""  # an age secret key, for "local" only; empty means a throwaway key
-    # A13: send each run the job's public key so its checkpoints are written encrypted. Leave off until the verifier can read them.
+    # A13: send each run the job's public key so its checkpoints are written encrypted (GPCK/2).
+    # Verifier, download, and hosting all read GPCK/2; turn on for staging first and live only after approval.
     encrypt_checkpoints: bool = False
     open_api: bool = False  # Only for a container whose port is published on 127.0.0.1, where clients never look local.
     # Protocol fee on accepted work, paid by the client on top. When set, every new job's spec must carry exactly these terms.
@@ -853,8 +854,10 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
                         locked = source.read()  # opening it needs the whole file in memory
                         actual = hashlib.sha256(locked).hexdigest()
                         if actual == digest:
-                            weights = io.BytesIO(job_keys.open_model(session, job.id, locked, entry.get("plaintext_sha256")))
-                            session.close()
+                            try:
+                                weights = io.BytesIO(job_keys.open_model(session, job.id, locked, entry.get("plaintext_sha256")))
+                            finally:
+                                session.close()
                             del locked
                             write_bundle(job.id, job.spec, checkpoint.manifest, checkpoint.manifest_hash, checkpoint.logical_step, weights, output)
                     else:
