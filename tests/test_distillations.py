@@ -36,17 +36,19 @@ def make(seeds=SEEDS, tests=TESTS, attempt=0, **changes):
 
 class Platform:
     def __init__(self):
-        self.calls, self.down = [], False
+        self.calls, self.down, self.job_ids = [], False, []
 
-    def generated(self, distillation_id, rows_jsonl, passed, reasons):
+    def generated(self, distillation_id, rows_jsonl, passed, reasons, *, generation_job_id=None):
         if self.down:
             raise RuntimeError("the Platform answered 503")
         self.calls.append(("generated", distillation_id, rows_jsonl, passed, reasons))
+        self.job_ids.append(generation_job_id)
 
-    def failed(self, distillation_id, reason):
+    def failed(self, distillation_id, reason, *, generation_job_id=None):
         if self.down:
             raise RuntimeError("down")
         self.calls.append(("failed", distillation_id, reason))
+        self.job_ids.append(generation_job_id)
 
 
 class Base(unittest.TestCase):
@@ -142,6 +144,50 @@ class Accepting(Base):
             self.post()
         self.assertNotIn("mera parcel", "\n".join(captured.output))
 
+    def test_concurrent_same_create_requests_return_the_same_job(self):
+        import os
+        import tempfile
+        import threading
+        from sqlalchemy import create_engine
+        from ekido_coordinator.models import Base as Tables
+
+        fd, path = tempfile.mkstemp(suffix=".sqlite")
+        os.close(fd)
+        engine = create_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
+        try:
+            Tables.metadata.create_all(engine)
+            spec, data = make()
+            barrier = threading.Barrier(2)
+            results, errors = [], []
+
+            class SyncedSession(Session):
+                def scalar(self, *args, **kwargs):
+                    value = super().scalar(*args, **kwargs)
+                    if not getattr(self, "_waited", False):
+                        self._waited = True
+                        barrier.wait(timeout=5)
+                    return value
+
+            def run():
+                try:
+                    with SyncedSession(engine) as s:
+                        job = distillations.create(s, distillation_id="d-race", spec=spec, seeds_jsonl=data, enabled=True)
+                        results.append(job.job_id)
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=run) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 2)
+            self.assertEqual(results[0], results[1])
+        finally:
+            engine.dispose()
+            os.unlink(path)
+
 
 class Reporting(Base):
     def job(self):
@@ -205,6 +251,57 @@ class Reporting(Base):
         self.assertNotIn("tok-secret", str(caught.exception))
         with self.assertRaises(ValueError):
             distillations.PlatformReports("http://x", "")
+
+    def test_both_reports_send_generation_job_id_and_stale_generation_is_final(self):
+        import json
+
+        job_id = self.job()
+        seen = []
+
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, n=-1): return b"{}"
+
+        def stale_top(req, t):
+            seen.append(json.loads(req.data))
+            raise urllib.error.HTTPError("u", 409, "conflict", {}, io.BytesIO(b'{"error":"STALE_GENERATION"}'))
+
+        def stale_detail(req, t):
+            seen.append(json.loads(req.data))
+            raise urllib.error.HTTPError("u", 409, "conflict", {}, io.BytesIO(b'{"detail":{"error":"STALE_GENERATION","detail":"old"}}'))
+
+        with Session(self.engine) as s:
+            row = s.get(DistillationJob, job_id)
+            row.rows_jsonl, row.progress, row.report = '{"label":"order","text":"secret"}\n', "p", {"k": 1}
+            s.commit()
+        with Session(self.engine) as s:
+            platform = distillations.PlatformReports("http://x", "tok", opener=stale_top)
+            distillations.finish(s, job_id, rows_jsonl='{"label":"order","text":"secret"}\n', passed=True, reasons=[], platform=platform)
+        self.assertEqual(seen[0]["generation_job_id"], job_id)
+        row = self.rows()[0]
+        self.assertEqual((row.state, row.seeds_jsonl, row.rows_jsonl, row.progress, row.report), ("FAILED", None, None, None, None))
+
+        spec, data = make()
+        second = self.post(spec=spec, seeds=data, distillation_id="d-2").json()["job_id"]
+        with Session(self.engine) as s:
+            platform = distillations.PlatformReports("http://x", "tok", opener=stale_detail)
+            distillations.fail(s, second, "no device", platform=platform)
+        self.assertEqual(seen[1]["generation_job_id"], second)
+        row2 = next(r for r in self.rows() if r.job_id == second)
+        self.assertEqual((row2.state, row2.seeds_jsonl), ("FAILED", None))
+
+        # A different 409 is not treated as final.
+        spec, data = make()
+        third = self.post(spec=spec, seeds=data, distillation_id="d-3").json()["job_id"]
+
+        def other_conflict(req, t):
+            raise urllib.error.HTTPError("u", 409, "conflict", {}, io.BytesIO(b'{"error":"OTHER"}'))
+
+        with Session(self.engine) as s, self.assertRaises(RuntimeError):
+            distillations.fail(s, third, "no device", platform=distillations.PlatformReports("http://x", "tok", opener=other_conflict))
+        row3 = next(r for r in self.rows() if r.job_id == third)
+        self.assertEqual((row3.state, row3.seeds_jsonl is not None), ("QUEUED", True))
 
 
 if __name__ == "__main__":

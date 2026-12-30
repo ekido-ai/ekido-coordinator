@@ -1044,11 +1044,13 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
             return JSONResponse(status_code=422, content={"error": "INVALID_REQUEST", "detail": f"Send kind {EARNINGS_KIND}, wallet and ts (now), and job_id for one job's proof."})
         if not verify_document(doc, body.signature, wallet):
             return JSONResponse(status_code=401, content={"error": "BAD_SIGNATURE", "detail": "The signature isn't from this wallet."})
-        result = proof_batcher.earnings_of(session, wallet)
         if job_id is not None:
-            if job_id not in {job["job_id"] for job in result["jobs"]}:
+            evidence = proof_batcher.wallet_payout_evidence(session, job_id, wallet)
+            if evidence is None:
                 raise HTTPException(status_code=404, detail="this wallet wasn't paid for that job")
-            result = {"job_id": job_id, "evidence": proof_batcher.payout_evidence(session, job_id), "proof": proof_batcher.proof_for_job(session, job_id)}
+            result = {"job_id": job_id, "evidence": evidence, "proof": proof_batcher.proof_for_job(session, job_id)}
+        else:
+            result = proof_batcher.earnings_of(session, wallet)
         return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
     @app.post("/providers/qualify")

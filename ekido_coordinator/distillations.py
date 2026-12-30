@@ -22,6 +22,7 @@ import uuid
 from typing import Any, Callable
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ekido_core import distill_contract
@@ -83,8 +84,25 @@ def create(session: Session, *, distillation_id: str, spec: Any, seeds_jsonl: st
     row = DistillationJob(job_id=str(uuid.uuid4()), distillation_id=distillation_id, attempt=spec["attempt"], state=QUEUED, spec=spec,
                           spec_sha256=fingerprint, seeds_jsonl=seeds_jsonl)
     session.add(row)
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        existing = session.scalar(select(DistillationJob).where(DistillationJob.distillation_id == distillation_id, DistillationJob.attempt == spec["attempt"]))
+        if existing is None:
+            raise
+        if existing.spec_sha256 != fingerprint:
+            raise Refused(409, "this distillation attempt was already requested with a different spec")
+        return existing
     return row
+
+
+class PlatformRefused(RuntimeError):
+    """The Platform answered with an HTTP error. `status` is the HTTP code and `error` its machine code, if sent."""
+
+    def __init__(self, status: int, message: str, error: str | None = None) -> None:
+        super().__init__(message)
+        self.status, self.error = status, error
 
 
 class PlatformReports:
@@ -109,13 +127,33 @@ class PlatformReports:
             with self._open(request, self._timeout) as response:
                 response.read(100_000)
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"the Platform answered {exc.code} to POST {path}") from None
+            error = None
+            try:
+                if exc.code == 409:
+                    raw = exc.read(10_000)
+                    data = json.loads(raw) if raw else None
+                    if isinstance(data, dict):
+                        if isinstance(data.get("error"), str):
+                            error = data["error"]
+                        elif isinstance(data.get("detail"), dict) and isinstance(data["detail"].get("error"), str):
+                            error = data["detail"]["error"]
+            except (OSError, ValueError):
+                error = None
+            finally:
+                exc.close()
+            raise PlatformRefused(exc.code, f"the Platform answered {exc.code} to POST {path}", error) from None
 
-    def generated(self, distillation_id: str, rows_jsonl: str, passed: bool, reasons: list[str]) -> None:
-        self._post(f"/internal/distillations/{urllib.request.quote(distillation_id, safe='')}/generated", {"rows_jsonl": rows_jsonl, "passed": passed, "reasons": reasons[:40]})
+    def generated(self, distillation_id: str, rows_jsonl: str, passed: bool, reasons: list[str], *, generation_job_id: str | None = None) -> None:
+        body: dict[str, Any] = {"rows_jsonl": rows_jsonl, "passed": passed, "reasons": reasons[:40]}
+        if generation_job_id is not None:
+            body["generation_job_id"] = generation_job_id
+        self._post(f"/internal/distillations/{urllib.request.quote(distillation_id, safe='')}/generated", body)
 
-    def failed(self, distillation_id: str, reason: str) -> None:
-        self._post(f"/internal/distillations/{urllib.request.quote(distillation_id, safe='')}/failed", {"reason": reason[:200]})
+    def failed(self, distillation_id: str, reason: str, *, generation_job_id: str | None = None) -> None:
+        body: dict[str, Any] = {"reason": reason[:200]}
+        if generation_job_id is not None:
+            body["generation_job_id"] = generation_job_id
+        self._post(f"/internal/distillations/{urllib.request.quote(distillation_id, safe='')}/failed", body)
 
 
 def _close(row: DistillationJob, state: str) -> None:
@@ -132,7 +170,15 @@ def finish(session: Session, job_id: str, *, rows_jsonl: str, passed: bool, reas
         raise Refused(404, "no such generation job")
     if row.state in (DONE, FAILED):
         return row
-    platform.generated(row.distillation_id, rows_jsonl if passed else "", passed, reasons)
+    try:
+        platform.generated(row.distillation_id, rows_jsonl if passed else "", passed, reasons, generation_job_id=row.job_id)
+    except PlatformRefused as exc:
+        if exc.status == 409 and exc.error == "STALE_GENERATION":
+            log.warning("generation job %s closed: stale generation", row.job_id)
+            _close(row, FAILED)
+            session.commit()
+            return row
+        raise
     _close(row, DONE if passed else FAILED)
     session.commit()
     return row
@@ -145,7 +191,15 @@ def fail(session: Session, job_id: str, reason: str, *, platform) -> Distillatio
         raise Refused(404, "no such generation job")
     if row.state in (DONE, FAILED):
         return row
-    platform.failed(row.distillation_id, reason)
+    try:
+        platform.failed(row.distillation_id, reason, generation_job_id=row.job_id)
+    except PlatformRefused as exc:
+        if exc.status == 409 and exc.error == "STALE_GENERATION":
+            log.warning("generation job %s closed: stale generation", row.job_id)
+            _close(row, FAILED)
+            session.commit()
+            return row
+        raise
     _close(row, FAILED)
     session.commit()
     return row

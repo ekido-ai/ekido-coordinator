@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session
 from ekido_core import distill_contract
 
 from . import distillations
-from .distillations import CHECKING, QUEUED, RUNNING
+from .distillations import CHECKING, DONE, FAILED, QUEUED, RUNNING
 from .jobs import StaleFencingToken
 from .models import DistillationJob, Provider
 
@@ -44,6 +44,7 @@ WHOLE_JOB = timedelta(hours=5)
 SILENCE = timedelta(minutes=30)  # one seed takes a few minutes, the first also loads the teacher
 GONE = timedelta(minutes=2)
 CHECK_AGAIN = timedelta(minutes=5)  # another verifier may take a check that got no answer
+ORPHAN_WAIT = timedelta(hours=1)  # how long to keep retrying a 404 from the Platform after the outcome is known
 KEEP_PROGRESS = ("DISCONNECT", "HEARTBEAT_LOST", "OOM", "PROCESS_EXIT", "START_FAILED", "STALLED")
 SAME_DEVICE_AGAIN = ("DISCONNECT", "HEARTBEAT_LOST")
 
@@ -114,11 +115,29 @@ class Generations:
 
     def _report(self, job_id: str, outcome: dict) -> None:
         with Session(self.engine) as session:
-            if "failed" in outcome:
-                distillations.fail(session, job_id, outcome["failed"], platform=self.platform)
-            else:
-                rows = session.get(DistillationJob, job_id).rows_jsonl or ""
-                distillations.finish(session, job_id, rows_jsonl=rows, passed=outcome["passed"], reasons=outcome["reasons"], platform=self.platform)
+            try:
+                if "failed" in outcome:
+                    distillations.fail(session, job_id, outcome["failed"], platform=self.platform)
+                else:
+                    rows = session.get(DistillationJob, job_id).rows_jsonl or ""
+                    distillations.finish(session, job_id, rows_jsonl=rows, passed=outcome["passed"], reasons=outcome["reasons"], platform=self.platform)
+            except distillations.PlatformRefused as exc:
+                if exc.status != 404:
+                    raise
+                with self._lock:
+                    row = session.get(DistillationJob, job_id)
+                    if row is None or row.state in (DONE, FAILED):
+                        return
+                    if row.moved_at is None:
+                        row.moved_at = _now()
+                        session.commit()
+                        raise
+                    if _age(row.moved_at) >= ORPHAN_WAIT:
+                        log.warning("generation job %s closed: not found on Platform", job_id)
+                        distillations._close(row, FAILED)
+                        session.commit()
+                        return
+                raise
 
     # --------------------------------------------------------------- devices
 
@@ -174,6 +193,7 @@ class Generations:
     @staticmethod
     def _end(session: Session, row: DistillationJob, outcome: dict) -> None:
         row.outcome = outcome
+        row.moved_at = _now()
         row.fencing_token += 1
         session.commit()
 
@@ -223,9 +243,10 @@ class Generations:
         """The oldest result without a verdict. One of our verifiers is enough: the check is plain arithmetic, the same on every machine."""
         with self._lock, Session(self.engine) as session:
             row = session.scalar(select(DistillationJob).where(
-                DistillationJob.state == CHECKING, or_(DistillationJob.checked_at.is_(None), DistillationJob.checked_at < _now() - CHECK_AGAIN))
+                DistillationJob.state == CHECKING, DistillationJob.outcome.is_(None),
+                or_(DistillationJob.checked_at.is_(None), DistillationJob.checked_at < _now() - CHECK_AGAIN))
                 .order_by(DistillationJob.created_at).limit(1))
-            if row is None or row.outcome is not None:
+            if row is None:
                 return None
             row.checker, row.checked_at = address.lower(), _now()
             session.commit()
@@ -242,9 +263,11 @@ class Generations:
             if passed:
                 row.rows_sha256 = rows_sha256
                 row.outcome = {"passed": True, "reasons": []}
+                row.moved_at = _now()
                 session.commit()
             elif row.tries >= MAX_TRIES:
                 row.outcome = {"passed": False, "reasons": reasons[:40]}
+                row.moved_at = _now()
                 session.commit()
             else:
                 log.warning("generation job %s: our check refused the rows of device %s: %s", job_id, row.provider_id, ", ".join(reasons[:10]))
