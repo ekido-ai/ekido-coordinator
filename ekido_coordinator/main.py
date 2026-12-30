@@ -238,6 +238,7 @@ class JoinProviderRequest(StrictModel):
 
 
 JOIN_KIND = "gpuchain.provider_join.v1"
+EARNINGS_KIND = "ekido.provider_earnings.v1"
 JOIN_MAX_AGE_SECONDS = 300
 MAX_DATASET_BYTES = 20 * 1024 * 1024  # the Platform refuses larger datasets too (ekido-platform v1_datasets)
 JOIN_MAX_PRICE = Decimal("1")  # USDC per step. A typo shouldn't list a provider at a ruinous price.
@@ -884,6 +885,9 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
     def settlement_preview(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
         """Who gets paid what, computed from the accepted lineage alone. Moves no money."""
         job = load_job(session, job_id)
+        if is_fiat(job):
+            # A rupee job's budget isn't USDC, and the Platform splits and pays it (fiat_settlement.py). Working it out here gave wrong sums.
+            return {"state": job.state, "payment_rail": "fiat", "lineage": [], "steps": {}, "payouts": {}, "refund": None, "protocol_fee": None}
         tip = job_service.latest_accepted_checkpoint(session, job)
         if tip is None:
             return {"state": job.state, "lineage": [], "steps": {}, "payouts": {}, "refund": str(job.budget)}
@@ -1016,6 +1020,27 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         session.add(provider)
         session.commit()
         return JSONResponse(status_code=201, content={"provider_id": provider.id, "name": provider.name, "created": True})
+
+    @app.post("/providers/earnings")
+    def provider_earnings(body: JoinProviderRequest, request: Request, session: Session = Depends(get_session)) -> JSONResponse:
+        """What this wallet earned, for its owner only: the wallet signs the question, as when it joined.
+
+        With a `job_id` in the signed document, it also gets what it needs to check that job's payout against the chain
+        (`ekido_core.proofs.verify_payouts` and `verify_proof`).
+        """
+        doc = body.document
+        wallet, issued, job_id = doc.get("wallet"), doc.get("ts"), doc.get("job_id")
+        if (doc.get("kind") != EARNINGS_KIND or not isinstance(wallet, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", wallet)
+                or type(issued) is not int or abs(time.time() - issued) > JOIN_MAX_AGE_SECONDS or not (job_id is None or isinstance(job_id, str))):
+            return JSONResponse(status_code=422, content={"error": "INVALID_REQUEST", "detail": f"Send kind {EARNINGS_KIND}, wallet and ts (now), and job_id for one job's proof."})
+        if not verify_document(doc, body.signature, wallet):
+            return JSONResponse(status_code=401, content={"error": "BAD_SIGNATURE", "detail": "The signature isn't from this wallet."})
+        result = proof_batcher.earnings_of(session, wallet)
+        if job_id is not None:
+            if job_id not in {job["job_id"] for job in result["jobs"]}:
+                raise HTTPException(status_code=404, detail="this wallet wasn't paid for that job")
+            result = {"job_id": job_id, "evidence": proof_batcher.payout_evidence(session, job_id), "proof": proof_batcher.proof_for_job(session, job_id)}
+        return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
     @app.post("/providers/qualify")
     def qualify(body: QualifyRequest) -> Any:
