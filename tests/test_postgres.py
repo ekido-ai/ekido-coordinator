@@ -177,7 +177,7 @@ class OnPostgres(unittest.TestCase):
         job_with("OPEN", "OTHER", 1, 1)
         stuck = job_with("VALIDATING", "NO_VERIFIER_QUORUM", 3, -10)
         job_with("VALIDATING", "NO_VERIFIER_QUORUM", 2, -10)
-        orchestrator = Orchestrator(self.connection, EventBus(), Mock(is_connected=Mock(return_value=True)), None)
+        orchestrator = Orchestrator(self.connection, EventBus(), Mock(is_connected=Mock(return_value=True)), Mock())  # a quality gate: without one, ordinary jobs stay in VALIDATING
         orchestrator.start_job = Mock(return_value="ASSIGNED")
         self.assertEqual(orchestrator.retry_waiting(), [waiting])
         with self.assertLogs("ekido_coordinator.orchestrator", level="ERROR"):
