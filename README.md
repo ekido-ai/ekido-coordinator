@@ -98,7 +98,6 @@ Before running migration `0008` on an existing PostgreSQL database, check `selec
 | `FINAL_EVALUATION_TIMEOUT_SECONDS` | Initial wait for final evaluation (default `1800`) |
 | `FINAL_EVALUATION_MAX_SECONDS` | Maximum wait for final evaluation (default `7200`) |
 
-How the final check waits, and what a verifier can refuse: [`docs/final-checks.md`](docs/final-checks.md).
 
 ## Contributing
 
