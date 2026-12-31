@@ -106,11 +106,13 @@ class Settings(BaseSettings):
     # Bytes one provider may upload that no committed checkpoint references yet.
     max_pending_upload_bytes: int = 2 * 1024**3
     verifier_addresses: str = ""  # Comma-separated. Empty means no quality gate, so jobs stop at VALIDATING.
+    # JSON object mapping dedicated allowlisted verifier addresses to provider IDs. Never map server keys.
+    verifier_providers: dict[str, str] = Field(default_factory=dict)
     verifier_quorum: int = 2
     final_evaluation_timeout_seconds: float = Field(default=1800.0, gt=0, allow_inf_nan=False)  # initial wait before checking progress
     final_evaluation_max_seconds: float = Field(default=7200.0, gt=0, allow_inf_nan=False)
     # A job whose final check cannot succeed (past its deadline, no quorum after several askings) is ended and refunded this many hours
-    # after its deadline. 0 (default): never ended automatically, only logged for the operator.
+    # after its deadline. At 0 only 1.5B jobs expire automatically after the required waits.
     abandon_stuck_checks_after_hours: float = Field(default=0.0, ge=0)
     # Chain settings. With no RPC_URL or ESCROW_ADDRESS, the coordinator runs with no chain.
     rpc_url: str = ""
@@ -182,6 +184,9 @@ class VerifierJobKeyRequest(StrictModel):
 
 class ClaimTaskRequest(StrictModel):
     address: str
+    provider_id: str | None = None
+    device: Literal["cpu", "cuda"] | None = None
+    free_mib: int | None = Field(default=None, ge=0, strict=True)
 
 
 class GenerationCheckRequest(StrictModel):
@@ -494,11 +499,12 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
                 await asyncio.sleep(60)
                 try:
                     await asyncio.to_thread(gateway.orchestrator.end_stuck_checks, settings.abandon_stuck_checks_after_hours)
-                    await asyncio.to_thread(gateway.orchestrator.retry_final_checks)
+                    if quality is not None:
+                        await asyncio.to_thread(gateway.orchestrator.retry_final_checks)
                 except Exception:
                     logging.getLogger(__name__).exception("final evaluation sweep failed")
 
-        evaluator = asyncio.create_task(evaluation_sweeper()) if quality is not None else None
+        evaluator = asyncio.create_task(evaluation_sweeper())
 
         async def placement_sweeper() -> None:
             while True:  # a job activated with no provider online starts when one connects
@@ -795,9 +801,12 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
         job = load_job(session, job_id)
+        view = job_view(job)
+        if job.state in ("VALIDATING", "FAILED") and gateway.orchestrator.provider_check(job.spec) and job.transitions:
+            view["message"] = job.transitions[-1].reason
         session.close()
         progress = quality.check_progress(job_id) if isinstance(quality, QuorumQuality) else None
-        return {**job_view(job), "check_progress": progress}
+        return {**view, "check_progress": progress}
 
     @app.post("/jobs/{job_id}/cancel")
     def cancel_job(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
@@ -1223,10 +1232,15 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, q
         logging.getLogger(__name__).warning("verifier %s refused job %s kind=%s code=%s", *key)
         return {"ok": True}
 
+    verifier_providers = {address.lower(): pid for address, pid in settings.verifier_providers.items()}
+
     @app.post("/verifier/tasks/claim")
     def claim_task(body: ClaimTaskRequest, session: Session = Depends(get_session), authorization: str | None = Header(default=None)) -> dict[str, Any] | None:
         require_verifier_session(body.address, authorization)
-        task = quality.claim(body.address)
+        if body.provider_id and verifier_providers.get(body.address.lower()) == body.provider_id:
+            task = quality.claim(body.address, provider_id=body.provider_id, device=body.device, free_mib=body.free_mib)
+        else:
+            task = quality.claim(body.address)
         if task is None:
             return None
         job = load_job(session, task["job_id"])

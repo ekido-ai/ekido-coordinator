@@ -13,7 +13,7 @@ from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Protocol
+from typing import Callable, Protocol
 
 from sqlalchemy import func, select
 from sqlalchemy.engine import Engine
@@ -25,7 +25,7 @@ from ekido_core.job_states import JobState
 from . import jobs as job_service
 from .events import EventBus, record_event
 from .models import AdaptationManifest, Checkpoint, DashboardEventRow, DistillationJob, GpuHardware, Job, JobAssignment, JobKey, Provider, ProviderReputation, RecoveryEvent, TrainingRun, Wallet
-from .quality_service import EvaluationStopped, reports_for
+from .quality_service import EvaluationStopped, QualityTimeout, reports_for
 from .scheduler import Candidate, Requirements, rank
 
 log = logging.getLogger(__name__)
@@ -39,6 +39,18 @@ DEVICE_STATES = (JobState.ASSIGNED, JobState.RUNNING, JobState.RECOVERING)
 # than retrained. A model below the recipe's quality bar counts too (ekido-ai/ekido-internal#182): a refund waits for the retries.
 MAX_FINAL_EVALUATIONS = 3
 MIN_FAILED_ASKINGS = 3  # askings without a quorum before a job past its deadline counts as stuck
+
+# One model at a time (baseline, reference, candidate). Round weights up to GiB:
+# ~0.5/1.5 billion parameters x 2 bytes (CUDA FP16) or 4 (CPU FP32),
+# plus 1/2 GiB respectively for adapters, activations, generation cache and runtime.
+# These are free MiB estimates. The small model retains its original unrestricted routing.
+LARGE_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
+CHECK_MEMORY_MIB = {
+    "Qwen/Qwen2.5-0.5B-Instruct": {"cuda": 2048, "cpu": 4096},
+    LARGE_MODEL: {"cuda": 4096, "cpu": 8192},
+}
+NO_CHECK_DEVICE = "No other free provider with enough memory could complete the 1.5B final check."
+
 
 class AgentLink(Protocol):
     """How the orchestrator reaches providers. The gateway implements it, and tests fake it. All calls block."""
@@ -60,7 +72,7 @@ class AgentLink(Protocol):
 
 
 class QualityLink(Protocol):
-    def evaluate(self, job_id: str, checkpoint_hash: str, reference_hash: str | None, *, is_final: bool) -> str:
+    def evaluate(self, job_id: str, checkpoint_hash: str, reference_hash: str | None, *, is_final: bool, reserve: Callable[[str, str, int], bool] | None = None) -> str:
         """Blocks until a verifier quorum decides. Returns PASS or FAIL."""
 
 
@@ -655,6 +667,34 @@ class Orchestrator:
             Checkpoint.logical_step >= job.spec["total_logical_steps"]
         ).order_by(Checkpoint.logical_step.desc()).limit(1))
 
+    @staticmethod
+    def provider_check(spec: dict) -> bool:
+        model = spec.get("model")
+        return isinstance(model, dict) and model.get("id") == LARGE_MODEL
+
+    def _reserve_verifier(self, job_id: str, provider_id: str, device: str, free_mib: int, excluded: set[str]) -> bool:
+        required = CHECK_MEMORY_MIB[LARGE_MODEL].get(device)
+        if not required or free_mib < required or provider_id in excluded or not self.agents.is_connected(provider_id):
+            return False
+        with Session(self.engine) as session:
+            provider = session.get(Provider, provider_id)
+            if not provider or (provider.capacity_mib is not None and provider.capacity_mib < required):
+                return False
+            hardware = session.get(GpuHardware, provider.physical_gpu_id) if provider.physical_gpu_id else None
+            if device == "cuda" and (not hardware or hardware.vram_mib < required or hardware.compute_cap == "cpu"):
+                return False
+            # Exclude all training attempts, including a replaced trainer or another profile on its GPU.
+            trainers = session.scalars(select(Provider).join(JobAssignment, JobAssignment.provider_id == Provider.id)
+                                       .where(JobAssignment.job_id == job_id))
+            for trainer in trainers:
+                if trainer.id == provider_id or trainer.wallet_id == provider.wallet_id:
+                    return False
+                if hardware and trainer.physical_gpu_id:
+                    other = session.get(GpuHardware, trainer.physical_gpu_id)
+                    if other and (other.id == hardware.id or (hardware.uuid_hash and other.uuid_hash == hardware.uuid_hash)):
+                        return False
+            return self.hold(session, provider_id, f"check:{job_id}:{provider_id}")
+
     def on_run_finished(self, job_id: str, fencing_token: int, *, background: bool = False) -> str:
         """Finished training doesn't complete the job. Only the Quality Guard can."""
         with Session(self.engine) as session:
@@ -662,7 +702,9 @@ class Orchestrator:
             job_service.require_current_token(job, fencing_token)
             if job.state != JobState.RUNNING.value:
                 return job.state
-            self._move(session, job, JobState.VALIDATING, "Training finished, final evaluation running")
+            reason = ("Training finished. Waiting for another provider with enough memory to check the 1.5B model."
+                      if self.provider_check(job.spec) else "Training finished, final evaluation running")
+            self._move(session, job, JobState.VALIDATING, reason)
             if self._final_checkpoint(session, job) is None:
                 # A provider saying it's finished without a final checkpoint proves nothing.
                 session.commit()
@@ -703,7 +745,7 @@ class Orchestrator:
         without a quorum. Each is logged for the operator. With `after_hours` above zero, one that is that long past its deadline is ended
         as FAILED, which refunds the customer. Returns the jobs ended.
 
-        With `after_hours` at 0 (the default) nothing is ended: ending money-holding jobs is the operator's choice. A verdict that arrives
+        With `after_hours` at 0 only provider-only final checks expire automatically. A verdict that arrives
         after a job was ended changes nothing (on_final_verdict looks at the state first)."""
         ended = []
         now = datetime.now(timezone.utc)
@@ -718,19 +760,29 @@ class Orchestrator:
                     job = session.get(Job, job_id)
                     if job.state != JobState.VALIDATING.value or self._seconds_left(job) > 0:
                         continue
-                    failed = session.scalar(select(func.count()).select_from(DashboardEventRow).where(
+                    large = self.provider_check(job.spec)
+                    if self.quality is None and not large:
+                        continue
+                    misses = select(func.count()).select_from(DashboardEventRow).where(
                         DashboardEventRow.job_id == job_id, DashboardEventRow.event["type"].as_string() == "failure.warning",
-                        DashboardEventRow.event["data"]["rule"].as_string() == "NO_VERIFIER_QUORUM"))
-                    if failed < MIN_FAILED_ASKINGS:
+                        DashboardEventRow.event["data"]["rule"].as_string() == "NO_VERIFIER_QUORUM")
+                    if large:
+                        # Earlier recovery checks and rejected checkpoints cannot shorten this wait.
+                        tip = self._final_checkpoint(session, job)
+                        if tip is None:
+                            continue
+                        misses = misses.where(DashboardEventRow.event["data"]["checkpoint_hash"].as_string() == tip.manifest_hash)
+                    failed = session.scalar(misses)
+                    if self.quality is not None and failed < MIN_FAILED_ASKINGS:
                         continue
                     overdue = timedelta(seconds=-self._seconds_left(job))
                     if job_id not in self._reported_stuck:
                         self._reported_stuck.add(job_id)
-                        log.error("job %s: final check has no quorum after %d askings and is %.0f hours past its deadline; the money stays held. "
+                        log.error("job %s: final check has no quorum after %d askings and is %.0f hours past its deadline. "
                                   "Check verifier refusal warnings (RUNBOOK, stuck final check).", job_id, failed, overdue.total_seconds() / 3600)
-                    if after_hours <= 0 or overdue < timedelta(hours=after_hours):
+                    if (not large and after_hours <= 0) or overdue < timedelta(hours=after_hours):
                         continue
-                    self._move(session, job, JobState.FAILED, "the final check could not be completed")  # also records it on the timeline
+                    self._move(session, job, JobState.FAILED, NO_CHECK_DEVICE if large else "the final check could not be completed")  # also records it on the timeline
                     self._emit(session, "failure.warning", job_id, {"rule": "CHECK_ABANDONED", "detail": f"no quorum after {failed} askings"})
                 ended.append(job_id)
                 self._notify_finished(job_id)  # a rupee job is refunded here, or by the fiat sweep if the Platform is down
@@ -763,15 +815,40 @@ class Orchestrator:
                 reference = job_service.latest_accepted_checkpoint(session, job)
                 tip_hash = tip.manifest_hash
                 reference_hash = reference.manifest_hash if reference else None
+                large = self.provider_check(job.spec)
+                reserved: set[str] = set()
+                previous: set[str] = set()
+                if large:
+                    warnings = session.scalars(select(DashboardEventRow.event).where(
+                        DashboardEventRow.job_id == job_id, DashboardEventRow.event["type"].as_string() == "failure.warning",
+                        DashboardEventRow.event["data"]["checkpoint_hash"].as_string() == tip_hash))
+                    for warning in warnings:
+                        previous.update(warning["data"].get("check_providers", []))
                 session.commit()
+
+                def reserve(provider_id: str, device: str, free_mib: int) -> bool:
+                    if not self._reserve_verifier(job_id, provider_id, device, free_mib, previous | reserved):
+                        return False
+                    reserved.add(provider_id)
+                    return True
+
                 try:
-                    verdict = self.quality.evaluate(job_id, tip_hash, reference_hash, is_final=True)
+                    if large:
+                        verdict = self.quality.evaluate(job_id, tip_hash, reference_hash, is_final=True, reserve=reserve)
+                    else:
+                        verdict = self.quality.evaluate(job_id, tip_hash, reference_hash, is_final=True)
                 except EvaluationStopped:
                     return JobState.VALIDATING.value
                 except Exception as exc:
                     # No quorum isn't a pass. The job stays in VALIDATING, and the money stays locked.
-                    self._emit(session, "failure.warning", job.id, {"rule": "NO_VERIFIER_QUORUM", "detail": str(exc)[:200]})
+                    warning = {"rule": "NO_VERIFIER_QUORUM", "detail": str(exc)[:200]}
+                    if large and isinstance(exc, QualityTimeout):
+                        warning.update(detail=NO_CHECK_DEVICE, checkpoint_hash=tip_hash, check_providers=sorted(exc.unresponsive))
+                    self._emit(session, "failure.warning", job.id, warning)
                     return job.state
+                finally:
+                    for provider_id in reserved:
+                        self.release(f"check:{job_id}:{provider_id}")
             return self.on_final_verdict(job_id, tip_hash, verdict)
         finally:
             with self._evaluating_lock:
