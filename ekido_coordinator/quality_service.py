@@ -7,6 +7,7 @@ disclosed in the product: it is not a decentralized verifier network.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import threading
 import uuid
 from time import monotonic
@@ -43,7 +44,9 @@ def reports_for(quality, session, job_id, hashes):
 
 
 class QualityTimeout(Exception):
-    pass
+    def __init__(self, message: str, *, unresponsive: tuple[str, ...] = ()):
+        super().__init__(message)
+        self.unresponsive = unresponsive
 
 
 class EvaluationStopped(Exception):
@@ -61,6 +64,8 @@ class EvaluationTask:
     checkpoint_hash: str
     reference_hash: str | None
     is_final: bool
+    reserve: Callable[[str, str, int], bool] | None = None
+    providers: dict[str, str] = field(default_factory=dict)
     reports: list[dict] = field(default_factory=list)
     claimed_by: set[str] = field(default_factory=set)
     claimed_at: dict[str, float] = field(default_factory=dict)
@@ -93,8 +98,9 @@ class QuorumQuality:
         self.on_report = None  # Set by the app, to show each verifier's result on the dashboard.
         self.on_decision = None  # Persist signed evidence before making a decision visible.
 
-    def evaluate(self, job_id: str, checkpoint_hash: str, reference_hash: str | None, *, is_final: bool) -> str:
+    def evaluate(self, job_id: str, checkpoint_hash: str, reference_hash: str | None, *, is_final: bool, reserve: Callable[[str, str, int], bool] | None = None) -> str:
         task = EvaluationTask(uuid.uuid4().hex, job_id, checkpoint_hash, reference_hash, is_final)
+        task.reserve = reserve
         timeout = self.final_timeout if is_final else self.timeout
         with self.lock:
             if is_final:
@@ -120,7 +126,11 @@ class QuorumQuality:
                     wait = self._extra_wait(task, now) if not task.done.is_set() else 0
                     if wait <= 0:
                         task.done.set()  # close submissions before releasing the lock
-                        raise QualityTimeout(f"no quorum for {checkpoint_hash} within {max(timeout, now - start):.0f}s")
+                        reported = {r["signer"].lower() for r in task.reports}
+                        # Keep responsive members of a partial quorum eligible to resend their signed result.
+                        missing = tuple(pid for signer, pid in task.providers.items() if signer not in reported)
+                        raise QualityTimeout(f"no quorum for {checkpoint_hash} within {max(timeout, now - start):.0f}s",
+                                             unresponsive=missing)
                     task.extended = True
         finally:
             with self.lock:
@@ -144,7 +154,7 @@ class QuorumQuality:
                 if task.is_final:
                     task.done.set()
 
-    def claim(self, verifier: str) -> dict | None:
+    def claim(self, verifier: str, *, provider_id: str | None = None, device: str | None = None, free_mib: int | None = None) -> dict | None:
         """The next task this verifier hasn't taken yet. One verifier can't report twice."""
         verifier = verifier.lower()
         if verifier not in self.verifiers:
@@ -158,6 +168,16 @@ class QuorumQuality:
                     continue
                 already_reported = any(str(report.get("signer", "")).lower() == verifier for report in task.reports)
                 if not task.done.is_set() and not already_reported and (claimed_at is None or now - claimed_at >= EVALUATION_CLAIM_LEASE_SECONDS):
+                    if task.reserve is not None:
+                        # Only authenticated provider offers can open this task or obtain its job key.
+                        if not provider_id or not device or not free_mib or verifier in task.claimed_by:
+                            continue
+                        # A split needs another independent vote, even if a quorum has already claimed.
+                        pending = len(task.claimed_by) - len(task.reports)
+                        best = max(len(side) for side in _votes(task, self.verifiers).values())
+                        if best + pending >= self.quorum or not task.reserve(provider_id, device, free_mib):
+                            continue
+                        task.providers[verifier] = provider_id
                     task.claimed_by.add(verifier)
                     task.claimed_at[verifier] = now
                     return {
@@ -166,6 +186,7 @@ class QuorumQuality:
                         "checkpoint_hash": task.checkpoint_hash,
                         "reference_hash": task.reference_hash,
                         "is_final": task.is_final,
+                        **({"verification_provider_id": provider_id} if task.reserve is not None else {}),
                     }
         return None
 
@@ -238,6 +259,8 @@ class QuorumQuality:
                 return None  # Already decided, or abandoned. A late report changes nothing.
             if task.deadline is not None and monotonic() >= task.deadline:
                 return None
+            if task.reserve is not None and signer not in task.claimed_by:
+                raise PermissionError("verifier did not claim this provider evaluation")
             if report.get("checkpoint_hash") not in (task.checkpoint_hash, "0" * 64):
                 raise ValueError("report is for a different checkpoint")
             if report.get("job_id") != task.job_id or report.get("reference_checkpoint_hash") != task.reference_hash or report.get("is_final") is not task.is_final:

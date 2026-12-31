@@ -20,7 +20,7 @@ ADDRESSES = [Account.from_key(key).address for key in KEYS]
 
 class VerifierAuth(unittest.TestCase):
     def setUp(self):
-        self.app = create_app(Settings(database_url="sqlite://", verifier_addresses=",".join(ADDRESSES), verifier_quorum=2, _env_file=None))
+        self.app = create_app(Settings(database_url="sqlite://", verifier_addresses=",".join(ADDRESSES), verifier_quorum=2, verifier_providers={ADDRESSES[1]: "approved"}, _env_file=None))
         self.client = TestClient(self.app, base_url="http://192.168.1.2:8000", client=("192.168.1.3", 50000))
         self.quality = self.app.state.gateway.orchestrator.quality
         self.task = EvaluationTask("task", "missing-job", "a" * 64, None, True)
@@ -32,6 +32,21 @@ class VerifierAuth(unittest.TestCase):
         response = self.client.post("/verifier/session", json={"message": message, "signature": signature})
         self.assertEqual(response.status_code, 200)
         return {"Authorization": "Bearer " + response.json()["token"]}
+
+    def test_mapped_verifier_can_offer_its_own_device(self):
+        offers = []
+        self.task.reserve = lambda *args: not offers.append(args)
+        body = {"address": ADDRESSES[1], "provider_id": "approved", "device": "cpu", "free_mib": 8192}
+        response = self.client.post("/verifier/tasks/claim", json=body, headers=self.login(1))
+        self.assertEqual(response.status_code, 404)  # authenticated claim reached the missing job
+        self.assertEqual(offers, [("approved", "cpu", 8192)])
+
+    def test_unmapped_verifier_cannot_offer_someone_elses_device(self):
+        self.task.reserve = lambda *args: True
+        body = {"address": ADDRESSES[0], "provider_id": "other", "device": "cuda", "free_mib": 8192}
+        response = self.client.post("/verifier/tasks/claim", json=body, headers=self.login())
+        self.assertIsNone(response.json())
+        self.assertFalse(self.task.claimed_by)
 
     def test_anonymous_claims_are_refused_without_consuming_a_task(self):
         for path in ("/verifier/tasks/claim", "/verifier/verdicts/claim"):
